@@ -3,16 +3,19 @@
  * measurements of how the user writes; all numeric behavior goes through the
  * shared helpers in ../lib.
  *
- * Non-English chat (greeklish + Greek) is pooled per source into a rhythm-only
- * fingerprint: it contributes rhythm, punctuation and casing habits, never
- * vocabulary.
+ * Non-English rows (greeklish and Greek, in every register — chat, mail and
+ * essay alike) are pooled per bucket into a rhythm-only fingerprint: they
+ * contribute rhythm, punctuation and casing habits, never vocabulary. A row
+ * arriving without a language tag is tagged here before that split, so an
+ * untagged source cannot smuggle non-English text into vocabulary work.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { Counter } from "../lib/counter.js";
 import { pyRound, mean, median } from "../lib/num.js";
-import { words, typoTokens, sentencesOf } from "../lib/text.js";
+import { words, typoTokens, sentencesOf, recordYear } from "../lib/text.js";
 import { corpusDir, profilesDir } from "../lib/paths.js";
+import { detectLang } from "../lib/lang.js";
 
 const PUNCT = [
   ".",
@@ -264,32 +267,9 @@ function rhythmOnly(fp: Fingerprint): Record<string, unknown> {
   return r;
 }
 
-/**
- * The year a record was written, whatever shape its timestamp arrived in.
- *
- * The sources write three timestamp shapes — ISO-8601 (session extract), a
- * bare four-digit year (RFC-5322 mail), epoch seconds or milliseconds (chat)
- * — and each must resolve to a year, or the period split (`-pre2023` /
- * `-recent`) never happens for that record and the voice's drift over time
- * stays invisible.
- */
-export function recordYear(ts: string): number | null {
-  const t = ts.trim();
-  // ISO-8601, with or without a time: the year is the leading field.
-  const iso = /^(\d{4})-\d{2}(?:-\d{2})?/.exec(t);
-  if (iso) return parseInt(iso[1]!, 10);
-  // RFC-5322 and anything else carrying the year as its own token.
-  for (const tok of t.split(/\s+/)) {
-    if (/^\d+$/.test(tok) && tok.length === 4) return parseInt(tok, 10);
-  }
-  // Epoch seconds or milliseconds, as the chat sources write.
-  if (/^\d{10}$|^\d{13}$/.test(t)) {
-    const ms = t.length === 13 ? Number(t) : Number(t) * 1000;
-    const y = new Date(ms).getUTCFullYear();
-    return Number.isFinite(y) ? y : null;
-  }
-  return null;
-}
+// Kept exported from this module for compatibility: the primitive now lives
+// in ../lib (the dedupe pass reads filing years from record lines too).
+export { recordYear } from "../lib/text.js";
 
 function readJsonl(file: string): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = [];
@@ -319,8 +299,19 @@ export function runFingerprint(): number {
   for (const fname of ["tagged.jsonl", "salvaged.jsonl"]) {
     const f = path.join(corpus, fname);
     if (fs.existsSync(f)) {
-      for (const o of readJsonl(f))
-        push(buckets, o["register"] as string, o["text"] as string);
+      for (const o of readJsonl(f)) {
+        const text = o["text"] as string;
+        // The tag and salvage stages write no language tag; an untagged row
+        // is classified here so a Greek essay lands in the rhythm bucket,
+        // not in the register's vocabulary profile.
+        const lang =
+          typeof o["lang"] === "string" ? o["lang"] : detectLang(text);
+        if (lang !== "en") {
+          push(rhythmBuckets, o["register"] as string, text);
+          continue;
+        }
+        push(buckets, o["register"] as string, text);
+      }
     }
   }
 
@@ -338,16 +329,19 @@ export function runFingerprint(): number {
         ((o["source"] as string) ?? `${kind}:x`).split(/:(.*)/s)[1] ?? "x";
       if (stem.endsWith("-account")) stem = stem.slice(0, -8);
       const bucket = `${kind}-${stem}`;
-      if (o["lang"] !== "en") {
-        if (kind === "chat") push(rhythmBuckets, bucket, o["text"] as string);
+      const text = o["text"] as string;
+      const lang = typeof o["lang"] === "string" ? o["lang"] : detectLang(text);
+      if (lang !== "en") {
+        // Rhythm-only for every register, not chat alone: a non-English mail
+        // row used to be dropped outright and a non-English essay row used
+        // to reach the vocabulary profile — both against the language rule.
+        push(rhythmBuckets, bucket, text);
         continue;
       }
-      push(buckets, bucket, o["text"] as string);
+      push(buckets, bucket, text);
       const y = recordYear(String(o["ts"] ?? ""));
-      if (y !== null && y < 2023)
-        push(buckets, `${bucket}-pre2023`, o["text"] as string);
-      else if (y !== null && y >= 2024)
-        push(buckets, `${bucket}-recent`, o["text"] as string);
+      if (y !== null && y < 2023) push(buckets, `${bucket}-pre2023`, text);
+      else if (y !== null && y >= 2024) push(buckets, `${bucket}-recent`, text);
     }
   }
 
