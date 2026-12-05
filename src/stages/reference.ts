@@ -41,7 +41,9 @@
  *    different exports speaks once too.
  * 5. authorship — enforced upstream, asserted here: mail keeps only the
  *    dominant sender; the Teams voice set is owner-only, with third-party
- *    rows held back by its review pass.
+ *    rows held back by its review pass. The provenance records which chat
+ *    authorship check actually applied — it never claims a reviewed set a
+ *    build was made without.
  *
  * Non-English records are kept and language-tagged: per the engine's language
  * invariant they contribute rhythm and register signal only, never vocabulary.
@@ -57,11 +59,15 @@
  * one file per register is created even when empty, so a register's absence
  * is visible as an empty file beside the provenance that explains it, plus
  * `provenance.json` and a human-readable `PROVENANCE.md`. Everything is
- * staged in a sibling directory and swapped in only after every register has
- * succeeded, so a failed rebuild never leaves register files and provenance
- * describing different runs; the directory and files are owner-only (0700 /
- * 0600), because they carry the user's private writing. Stdout is aggregates
- * only — counts and date ranges, never record text.
+ * staged in a private per-run sibling directory and swapped in only after
+ * every register has succeeded, so a failed rebuild never leaves register
+ * files and provenance describing different runs — and two overlapping
+ * rebuilds can never publish one run's manifest beside another run's files.
+ * An empty discovery never replaces an existing build. The directory and
+ * files are owner-only on Unix (0700 / 0600), because they carry the user's
+ * private writing; Windows does not apply Unix modes, and the provenance
+ * says so rather than claiming a guarantee the platform does not have.
+ * Stdout is aggregates only — counts and date ranges, never record text.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -72,9 +78,14 @@ import { detectLang } from "../lib/lang.js";
 /** The default first year of the agent era; the fingerprint stage splits here too. */
 const DEFAULT_CUTOFF = 2023;
 const OUT_DIR = "reference-pre-agent";
-/** Siblings used to stage a rebuild and to hold the previous build during the swap. */
-const STAGING_DIR = `${OUT_DIR}.staging`;
-const PREVIOUS_DIR = `${OUT_DIR}.prev`;
+/**
+ * Fixed sibling names an earlier version staged under. Recovered or cleared
+ * by every rebuild now: a failed swap back then could leave the only
+ * surviving build stranded in `.prev`, which the next attempt deleted
+ * before writing its replacement.
+ */
+const LEGACY_STAGING = `${OUT_DIR}.staging`;
+const LEGACY_PREVIOUS = `${OUT_DIR}.prev`;
 /** The output file for each register, named for what the fingerprint stage reads. */
 const OUT_FILES: Record<string, string> = {
   email: "email-reference.jsonl",
@@ -82,16 +93,61 @@ const OUT_FILES: Record<string, string> = {
   essay: "tagged.jsonl",
 };
 
-/** The date a timestamp was written on, as `YYYY-MM-DD`, or null. */
+/**
+ * The date a timestamp was written on, as `YYYY-MM-DD`, or null.
+ *
+ * Two rules keep the returned day trustworthy and host-independent:
+ * - An ISO-shaped timestamp is validated as a calendar date: `2022-02-31`
+ *   would otherwise roll over to March 3 inside the provenance, so it
+ *   resolves to no day and the record counts as undated, never mis-dated.
+ * - A timestamp carrying no offset is read as UTC, not host-local time. The
+ *   cutoff and the date range both speak UTC days, so the same record must
+ *   land on the same side of the cutoff on every machine, whatever the
+ *   host's timezone.
+ */
 function recordDate(ts: unknown): string | null {
   const t = String(ts ?? "").trim();
   if (!t) return null;
-  // Epoch seconds and milliseconds, as the chat sources write; ISO-8601 and
-  // RFC-5322 dates both parse directly.
+  // Epoch seconds and milliseconds, as the chat sources write.
   if (/^\d{10}$/.test(t)) return isoDay(Number(t) * 1000);
   if (/^\d{13}$/.test(t)) return isoDay(Number(t));
-  const d = new Date(t);
-  return Number.isNaN(d.getTime()) ? null : isoDay(d.getTime());
+  // ISO-8601, validated field by field before Date ever sees it.
+  const iso =
+    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(
+      t,
+    );
+  if (iso) {
+    const y = Number(iso[1]);
+    const mo = Number(iso[2]);
+    const d = Number(iso[3]);
+    if (mo < 1 || mo > 12) return null;
+    // Day 0 of the next month is the last day of this one.
+    if (d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return null;
+    if (iso[4] !== undefined) {
+      if (Number(iso[4]) > 23 || Number(iso[5]) > 59) return null;
+      if (iso[6] !== undefined && Number(iso[6]) > 59) return null;
+    }
+    if (iso[7] === undefined || iso[7] === "Z") {
+      // No offset (or Z): read as UTC — see the note above.
+      return isoDay(
+        Date.UTC(
+          y,
+          mo - 1,
+          d,
+          Number(iso[4] ?? 0),
+          Number(iso[5] ?? 0),
+          Number(iso[6] ?? 0),
+        ),
+      );
+    }
+    // An explicit offset: Date applies it, and the calendar check above has
+    // already ruled out a rolled-over day.
+    const p = new Date(t).getTime();
+    return Number.isNaN(p) ? null : isoDay(p);
+  }
+  // RFC-5322 and anything else parse directly.
+  const d2 = new Date(t);
+  return Number.isNaN(d2.getTime()) ? null : isoDay(d2.getTime());
 }
 
 function isoDay(ms: number): string {
@@ -229,6 +285,15 @@ function selectRegister(
         continue;
       }
       if (filter && !filter(o)) continue;
+      // A row whose text is not a string (null, a number, absent) is not a
+      // record this stage can publish: coercing it left a `text: null` row
+      // counted as retained that crashed the fingerprint stage later. It is
+      // counted malformed, and the original line never leaves.
+      const text = o["text"];
+      if (typeof text !== "string") {
+        excluded.malformed++;
+        continue;
+      }
       const d = recordDate(o["ts"]);
       const y = d === null ? null : Number(d.slice(0, 4));
       if (y === null) {
@@ -239,11 +304,10 @@ function selectRegister(
         excluded.dateCutoff++;
         continue;
       }
-      if (String(o["text"] ?? "").includes("—")) {
+      if (text.includes("—")) {
         excluded.aiMarker++;
         continue;
       }
-      const text = String(o["text"] ?? "");
       // Nothing leaves the stage without the tag that keeps non-English
       // writing out of vocabulary work downstream.
       if (typeof o["lang"] !== "string") {
@@ -321,10 +385,18 @@ function provenanceFor(
   };
 }
 
+/**
+ * Unix owner-only enforcement. Windows does not apply Unix modes (chmod maps
+ * to the read-only bit at best), so there the files keep whatever access the
+ * corpus directory passes down — the provenance says so instead of claiming
+ * a guarantee the platform does not have.
+ */
+const POSIX = process.platform !== "win32";
+
 /** Write a file owner-only, tightening the mode of a file that already exists. */
 function writePrivate(file: string, data: string): void {
   fs.writeFileSync(file, data, { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  if (POSIX) fs.chmodSync(file, 0o600);
 }
 
 const USAGE = [
@@ -340,7 +412,7 @@ const USAGE = [
   "",
   "The corpus dir comes from the environment (HYPHOS_CORPUS, else the",
   "package's corpus/). Output lands in <corpus>/reference-pre-agent/,",
-  "owner-only, in the file names the fingerprint stage reads — point",
+  "owner-only on Unix, in the file names the fingerprint stage reads — point",
   "HYPHOS_CORPUS at that directory to profile the reference corpus.",
 ];
 
@@ -379,8 +451,25 @@ export function runReference(argv: string[]): number {
   }
 
   const { email, chat, essay } = sourcesFor(corpus);
+  // An empty discovery is nearly always operator error — the wrong corpus
+  // dir, the sources moved aside — and rebuilding from it would replace a
+  // real build with empty registers, so an existing build is never replaced
+  // by nothing. A first build into an empty corpus stays allowed: the empty
+  // registers then document that there was nothing to find.
   if (
-    !fs.existsSync(path.join(corpus, "teams-review", "voice.jsonl")) &&
+    email.length + chat.length + essay.length === 0 &&
+    fs.existsSync(path.join(corpus, OUT_DIR))
+  ) {
+    process.stderr.write(
+      `reference: no source files discovered under ${corpus} — an existing reference build is never replaced by an empty discovery; nothing written\n`,
+    );
+    return 1;
+  }
+  const reviewedChatSetPresent = fs.existsSync(
+    path.join(corpus, "teams-review", "voice.jsonl"),
+  );
+  if (
+    !reviewedChatSetPresent &&
     fs.existsSync(path.join(corpus, "chat-teams.jsonl"))
   ) {
     process.stdout.write(
@@ -436,50 +525,120 @@ export function runReference(argv: string[]): number {
   const manifest = built.map((b) =>
     provenanceFor(corpus, b.name, b.files, b.r),
   );
+  // The authorship line records the check that ACTUALLY applied to this
+  // build: when the reviewed owner-only set is absent, the manifest must not
+  // claim reviewed chat authorship for registers an ordinary chat export
+  // filled on its own.
+  const authorshipRule = reviewedChatSetPresent
+    ? "authorship: enforced upstream — mail keeps only the dominant sender; chat comes from the reviewed owner-only set (teams-review/voice.jsonl) beside owner-authored chat exports, and the raw teams export is never a source"
+    : "authorship: enforced upstream — mail keeps only the dominant sender; the reviewed owner-only chat set (teams-review/voice.jsonl) was absent from this build, so it carries no teams material and any chat records come from owner-authored exports alone; the raw teams export is never a source";
   const prov = {
     generated: new Date().toISOString(),
     cutoff,
     cutoffRationale:
-      "records dated in the agent era or later are excluded; the year is read from the UTC calendar day the date range reports, so the cutoff and the reported range interpret every timestamp the same way (the default year matches the fingerprint stage's -pre2023/-recent split)",
+      "records dated in the agent era or later are excluded; the year is read from the UTC calendar day the date range reports, so the cutoff and the reported range interpret every timestamp the same way (the default year matches the fingerprint stage's -pre2023/-recent split); timestamps carrying no offset are read as UTC, and an impossible calendar date resolves to no day",
+    permissions: POSIX
+      ? "owner-only (0700 directory, 0600 files)"
+      : "Windows does not apply Unix owner-only modes; the files inherit the corpus directory's access list — restrict that folder",
     exclusionRule: [
       "date-cutoff: records dated in the agent era or later are excluded (the year of the UTC day this provenance's date range reports)",
-      "undated: records whose timestamp resolves to no calendar day are excluded — provenance needs a date",
-      "malformed: lines that do not parse as a JSON object are excluded",
+      "undated: records whose timestamp resolves to no calendar day, or names an impossible one, are excluded — provenance needs a date",
+      "malformed: lines that do not parse as a JSON object, or whose text is not a string, are excluded",
       "ai-marker: any text carrying an em-dash is excluded (pasted or AI-influenced text)",
       "duplicates: near-duplicate compositions are reduced to the fullest copy, across files",
-      "authorship: enforced upstream — mail keeps only the dominant sender; chat comes from the reviewed owner-only set, and the raw teams export is never a source",
+      authorshipRule,
     ],
     languageRule:
       "non-English records are kept and language-tagged (tagged here when a source carried no tag); they contribute rhythm and register signal only, never vocabulary",
     registers: manifest,
   };
 
-  // Stage everything in a sibling directory, then swap it in whole: a crash
-  // between registers can never leave register files and provenance
-  // describing different runs. The previous build survives the swap as .prev
-  // until the new one is in place.
+  // Stage everything in a PRIVATE sibling directory, then swap it in whole.
+  // The staging name is unique per run (mkdtemp: fresh, 0700), so two
+  // overlapping rebuilds never write into one another's staging — register
+  // files and provenance always leave this machine as one run's directory,
+  // renamed whole, and a manifest can never describe another run's files.
+  // The published build is moved aside under a name unique to this run and
+  // restored if the swap fails, so a half-finished rebuild never leaves the
+  // corpus without its reference directory.
   const out = path.join(corpus, OUT_DIR);
-  const staging = path.join(corpus, STAGING_DIR);
-  const previous = path.join(corpus, PREVIOUS_DIR);
-  fs.rmSync(staging, { recursive: true, force: true });
-  fs.rmSync(previous, { recursive: true, force: true });
-  fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
-  fs.chmodSync(staging, 0o700);
-  for (const b of built) {
-    writePrivate(
-      path.join(staging, OUT_FILES[b.name]!),
-      b.r.lines.map((l) => l + "\n").join(""),
-    );
+  // Recover a build the previous fixed-name scheme could orphan: a failed
+  // final rename left the only surviving copy in .prev with no published
+  // directory, and the next attempt then deleted it. Put it back first.
+  if (
+    !fs.existsSync(out) &&
+    fs.existsSync(path.join(corpus, LEGACY_PREVIOUS))
+  ) {
+    fs.renameSync(path.join(corpus, LEGACY_PREVIOUS), out);
   }
-  writePrivate(
-    path.join(staging, "provenance.json"),
-    JSON.stringify(prov, null, 1) + "\n",
-  );
-  writePrivate(path.join(staging, "PROVENANCE.md"), provenanceMarkdown(prov));
+  fs.rmSync(path.join(corpus, LEGACY_PREVIOUS), {
+    recursive: true,
+    force: true,
+  });
+  fs.rmSync(path.join(corpus, LEGACY_STAGING), {
+    recursive: true,
+    force: true,
+  });
 
-  if (fs.existsSync(out)) fs.renameSync(out, previous);
-  fs.renameSync(staging, out);
-  fs.rmSync(previous, { recursive: true, force: true });
+  const staging = fs.mkdtempSync(path.join(corpus, `${OUT_DIR}.staging-`));
+  const unique = path.basename(staging).slice(`${OUT_DIR}.staging-`.length);
+  const aside = path.join(corpus, `${OUT_DIR}.prev-${unique}`);
+  let published = false;
+  try {
+    for (const b of built) {
+      writePrivate(
+        path.join(staging, OUT_FILES[b.name]!),
+        b.r.lines.map((l) => l + "\n").join(""),
+      );
+    }
+    writePrivate(
+      path.join(staging, "provenance.json"),
+      JSON.stringify(prov, null, 1) + "\n",
+    );
+    writePrivate(path.join(staging, "PROVENANCE.md"), provenanceMarkdown(prov));
+
+    if (fs.existsSync(out)) fs.renameSync(out, aside);
+    try {
+      fs.renameSync(staging, out);
+    } catch (e) {
+      // Put the published build back before failing.
+      if (fs.existsSync(aside) && !fs.existsSync(out))
+        fs.renameSync(aside, out);
+      throw e;
+    }
+    published = true;
+    fs.rmSync(aside, { recursive: true, force: true });
+  } catch (e) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    process.stderr.write(
+      (published
+        ? `reference: published the rebuild but could not clean up ${aside} — `
+        : `reference: rebuild failed — nothing published, the previous build is untouched — `) +
+        `${e instanceof Error ? e.message : String(e)}\n`,
+    );
+    return 1;
+  }
+
+  // Sweep crash leftovers from earlier runs: unique-named staging/aside
+  // directories a killed process never cleaned. Only directories older than
+  // an hour are swept — a rebuild takes seconds, so anything younger is a
+  // live concurrent run's private directory, and deleting it (or its aside,
+  // the only copy of the build it moved out of the way) is exactly the
+  // corruption the private names exist to prevent.
+  const HOUR_MS = 3600_000;
+  for (const f of fs.readdirSync(corpus)) {
+    if (
+      !f.startsWith(`${OUT_DIR}.staging-`) &&
+      !f.startsWith(`${OUT_DIR}.prev-`)
+    ) {
+      continue;
+    }
+    const p = path.join(corpus, f);
+    const age = Date.now() - fs.statSync(p).mtimeMs;
+    if (Number.isFinite(age) && age > HOUR_MS) {
+      fs.rmSync(p, { recursive: true, force: true });
+    }
+  }
 
   process.stdout.write(`wrote ${out}\n`);
   return 0;
@@ -491,6 +650,8 @@ function provenanceMarkdown(prov: Record<string, unknown>): string {
     "# Reference corpus — pre-agent era (local-only)",
     "",
     `Generated ${prov["generated"]}. Cutoff: records before ${prov["cutoff"]} (the agent era; the year is read from the UTC day the date range reports).`,
+    "",
+    `Permissions: ${prov["permissions"]}.`,
     "",
     "## Exclusion rule",
     "",

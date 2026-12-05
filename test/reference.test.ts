@@ -423,8 +423,13 @@ describe("the reference corpus rebuild", () => {
       "utf8",
     );
 
+    // A source that cannot be read whatever the runner's privileges: a
+    // mode-000 file is still readable by root, so the rebuild would succeed
+    // exactly where the test asserts failure. A directory in the source's
+    // place fails to read for every user.
     const source = path.join(dir, "email-sent.jsonl");
-    fs.chmodSync(source, 0o000);
+    fs.rmSync(source);
+    fs.mkdirSync(source);
     try {
       const { code, stderr } = runCapturing(dir);
       expect(code).toBe(1);
@@ -436,9 +441,159 @@ describe("the reference corpus rebuild", () => {
         "first build",
       ]);
     } finally {
-      fs.chmodSync(source, 0o644);
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("never replaces an existing build with an empty discovery", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "the one record" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const before = fs.readFileSync(
+      path.join(outDir(dir), "provenance.json"),
+      "utf8",
+    );
+
+    // The sole source moved aside: rebuilding from nothing would publish an
+    // empty corpus over a real one — operator error, not a rebuild.
+    fs.rmSync(path.join(dir, "email-sent.jsonl"));
+    const { code, stderr } = runCapturing(dir);
+    expect(code).toBe(1);
+    expect(stderr).toContain("no source files discovered");
+    expect(
+      fs.readFileSync(path.join(outDir(dir), "provenance.json"), "utf8"),
+    ).toBe(before);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "the one record",
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("replaces the previous build whole: registers and provenance describe one run", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "first record of the first build" }),
+      rec({ ts: "2019-02-01", text: "second record of the first build" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-03-01", text: "the only record of the second build" }),
+    ]);
+    expect(run(dir)).toBe(0);
+
+    // A manifest from one run beside another run's files is the corruption
+    // overlap used to produce; a sequential rebuild must be consistent too.
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "the only record of the second build",
+    ]);
+    const prov = provenance(dir);
+    expect(prov.registers[0].kept).toBe(1);
+    expect(prov.registers[0].sources).toEqual([
+      { file: "email-sent.jsonl", kept: 1 },
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("recovers a build orphaned by the old swap and clears its fixed-name leftovers", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "once" }),
+    ]);
+    expect(run(dir)).toBe(0);
+
+    // Reproduce the old scheme's failure shape: the published directory
+    // stranded in .prev, no output in place. The next rebuild must recover
+    // it (never delete it) and leave no fixed-name siblings behind.
+    fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev"));
+    fs.mkdirSync(path.join(dir, "reference-pre-agent.staging"));
+    expect(run(dir)).toBe(0);
+    expect(
+      fs.readdirSync(dir).filter((f) => f.startsWith("reference-")),
+    ).toEqual(["reference-pre-agent"]);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual(["once"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("reads an offset-less timestamp as UTC and refuses impossible calendar dates", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      // No offset: read as UTC, so the cutoff decides the same way on every
+      // host — on a UTC+2 host a local reading puts this before 2023.
+      rec({ ts: "2023-01-01T00:30:00", text: "utc midnight cut" }),
+      rec({ ts: "2022-01-01T00:30:00", text: "utc midnight kept" }),
+      // February 31st rolls to March 3 when parsed naively; it is no day.
+      rec({ ts: "2022-02-31", text: "impossible day" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "utc midnight kept",
+    ]);
+    const prov = provenance(dir);
+    expect(prov.registers[0].excluded.dateCutoff).toBe(1);
+    expect(prov.registers[0].excluded.undated).toBe(1);
+    expect(prov.registers[0].dateRange).toEqual({
+      min: "2022-01-01",
+      max: "2022-01-01",
+    });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("excludes a row whose text is not a string instead of publishing it", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "good row" }),
+      rec({ ts: "2019-01-02", text: null }),
+    ]);
+    expect(run(dir)).toBe(0);
+    // A null text used to be coerced for every check but published as null,
+    // and the fingerprint stage threw on it; it counts malformed here.
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual(["good row"]);
+    expect(provenance(dir).registers[0].excluded.malformed).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("records which chat authorship check applied, reviewed set or not", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "chat-other.jsonl", [
+      rec({ ts: "2021-01-01", source: "chat:facebook", text: "facebook row" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    // No reviewed set exists, and an ordinary chat export filled the chat
+    // register alone: the provenance must not claim a reviewed owner-only
+    // set for material no review ever saw.
+    const absent = provenance(dir).exclusionRule[5];
+    expect(absent).toContain("teams-review/voice.jsonl");
+    expect(absent).toContain("was absent");
+
+    fs.mkdirSync(path.join(dir, "teams-review"));
+    writeJsonl(path.join(dir, "teams-review"), "voice.jsonl", [
+      rec({ ts: "2021-02-01", source: "chat:teams", text: "reviewed row" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    expect(provenance(dir).exclusionRule[5]).toContain(
+      "reviewed owner-only set",
+    );
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("states the output's permission guarantee in the provenance", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "private writing" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const prov = provenance(dir);
+    if (process.platform === "win32") {
+      expect(prov.permissions).toContain("inherit");
+    } else {
+      expect(prov.permissions).toContain("0700");
+      expect(prov.permissions).toContain("0600");
+    }
+    const md = fs.readFileSync(path.join(outDir(dir), "PROVENANCE.md"), "utf8");
+    expect(md).toContain(`Permissions: ${prov.permissions}`);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   it("honors a --year override for the cutoff, in both spellings", () => {
