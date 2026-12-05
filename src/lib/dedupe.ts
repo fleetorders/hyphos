@@ -17,6 +17,7 @@
  *   original is the one deleted. Jaccard only fires when two texts are
  *   substantially the same text.
  */
+import { recordYear } from "./text.js";
 
 /** Below this many words, a repeat is a habit, not a filing artifact. */
 export const DEDUP_MIN_WORDS = 25;
@@ -121,11 +122,39 @@ export function dropNearDuplicates<T>(
  *
  * Every stage holds its output as encoded lines rather than records, so this
  * saves each one re-deriving the same two accessors.
+ *
+ * A copy is deduplicated only against copies FILED IN THE SAME YEAR. The
+ * longest copy of a composition filed again in a later year used to erase the
+ * earlier year's original outright, and the consumers that split a voice by
+ * era — the `hyphos reference` stage above all — can never recover it: a
+ * text first written in 2020 and re-sent longer in 2024 left that stage with
+ * nothing at all to keep from it. A composition may therefore speak once per
+ * year it was filed in; within a year, still only the fullest copy survives.
+ * A line whose year cannot be read forms its own partition, so undated
+ * duplicates still collapse against each other.
  */
 export function dropNearDuplicateLines(lines: string[]): DedupeResult<string> {
-  return dropNearDuplicates(
-    lines,
-    (l) => String((JSON.parse(l) as { text?: unknown }).text ?? ""),
-    (l) => Number((JSON.parse(l) as { words?: unknown }).words ?? 0),
-  );
+  const yearOf = (l: string): number | null =>
+    recordYear(String((JSON.parse(l) as { ts?: unknown }).ts ?? ""));
+  const byYear = new Map<number | null, string[]>();
+  for (const l of lines) {
+    const y = yearOf(l);
+    const part = byYear.get(y);
+    if (part) part.push(l);
+    else byYear.set(y, [l]);
+  }
+  const kept: string[] = [];
+  let removed = 0;
+  let removedWords = 0;
+  for (const part of byYear.values()) {
+    const r = dropNearDuplicates(
+      part,
+      (l) => String((JSON.parse(l) as { text?: unknown }).text ?? ""),
+      (l) => Number((JSON.parse(l) as { words?: unknown }).words ?? 0),
+    );
+    kept.push(...r.kept);
+    removed += r.removed;
+    removedWords += r.removedWords;
+  }
+  return { kept, removed, removedWords };
 }

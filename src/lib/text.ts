@@ -78,3 +78,29 @@ export function demojibake(s: string): string {
   if (decoded.includes("�")) return s;
   return decoded;
 }
+
+/**
+ * The year a record was written, whatever shape its timestamp arrived in.
+ *
+ * The sources write three timestamp shapes — ISO-8601, a bare four-digit
+ * year, epoch seconds or milliseconds — and each must resolve to a year, or
+ * the period split (`-pre2023` / `-recent`) never happens for that record
+ * and the voice's drift over time stays invisible.
+ */
+export function recordYear(ts: string): number | null {
+  const t = ts.trim();
+  // ISO-8601, with or without a time: the year is the leading field.
+  const iso = /^(\d{4})-\d{2}(?:-\d{2})?/.exec(t);
+  if (iso) return parseInt(iso[1]!, 10);
+  // RFC-5322 and anything else carrying the year as its own token.
+  for (const tok of t.split(/\s+/)) {
+    if (/^\d+$/.test(tok) && tok.length === 4) return parseInt(tok, 10);
+  }
+  // Epoch seconds or milliseconds.
+  if (/^\d{10}$|^\d{13}$/.test(t)) {
+    const ms = t.length === 13 ? Number(t) : Number(t) * 1000;
+    const y = new Date(ms).getUTCFullYear();
+    return Number.isFinite(y) ? y : null;
+  }
+  return null;
+}

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   dropNearDuplicates,
+  dropNearDuplicateLines,
   shingles,
   DEDUP_MIN_WORDS,
 } from "../src/lib/dedupe.js";
@@ -100,6 +101,47 @@ describe("dropNearDuplicates", () => {
   it("handles an empty input and a single record", () => {
     expect(run([]).kept).toHaveLength(0);
     expect(run([rec(LETTER)]).kept).toHaveLength(1);
+  });
+});
+
+describe("dropNearDuplicateLines", () => {
+  const line = (ts: string, text: string, words: number): string =>
+    JSON.stringify({ ts, source: "test:x", lang: "en", words, text });
+
+  it("keeps a copy filed in a different year, so era-split consumers keep the earlier original", () => {
+    // The 2024 resend is the longer copy, so longest-wins used to erase the
+    // 2020 original outright — leaving a pre-2023 reference corpus with
+    // nothing to keep for this composition.
+    const original = line("2020-05-05T10:00:00Z", LETTER, 30);
+    const resend = line(
+      "2024-05-05T10:00:00Z",
+      LETTER + " and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([original, resend]);
+    expect(r.kept).toHaveLength(2);
+    expect(r.removed).toBe(0);
+  });
+
+  it("still collapses duplicates within one filing year", () => {
+    const a = line("2020-05-05T10:00:00Z", LETTER, 30);
+    const fuller = line(
+      "2020-06-06T10:00:00Z",
+      LETTER + " and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([a, fuller]);
+    expect(r.kept).toHaveLength(1);
+    expect(JSON.parse(r.kept[0]!).words).toBe(36);
+    expect(r.removed).toBe(1);
+  });
+
+  it("collapses duplicates whose year cannot be read against each other", () => {
+    const a = line("", LETTER, 30);
+    const b = line("", LETTER, 30);
+    const r = dropNearDuplicateLines([a, b]);
+    expect(r.kept).toHaveLength(1);
+    expect(r.removed).toBe(1);
   });
 });
 
