@@ -80,4 +80,60 @@ describe("claudeScratchDir", () => {
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
+
+  it("refuses an override parent that is not the user's alone", () => {
+    // Whoever controls the parent can replace or steer the scratch child
+    // after every child-side check, so a group- or world-writable parent is
+    // refused before anything runs in it. (Ownership by another account
+    // cannot be staged from a test; the writable-mode check fires first in
+    // that case too, since a foreign owner's folder passes no check here.)
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
+    process.env.HYPHOS_SCRATCH = base;
+    try {
+      fs.chmodSync(base, 0o770); // group-writable
+      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+      fs.chmodSync(base, 0o777); // world-writable
+      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+      fs.chmodSync(base, 0o700); // the user's alone again
+      expect(claudeScratchDir()).toBe(path.join(base, "hyphos-rewrite"));
+    } finally {
+      delete process.env.HYPHOS_SCRATCH;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an override parent that is missing or not a directory", () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
+    process.env.HYPHOS_SCRATCH = base;
+    try {
+      process.env.HYPHOS_SCRATCH = path.join(base, "no-such-dir");
+      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+      const file = path.join(base, "a-file");
+      fs.writeFileSync(file, "not a dir");
+      process.env.HYPHOS_SCRATCH = file;
+      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+    } finally {
+      delete process.env.HYPHOS_SCRATCH;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("tightens a pre-existing permissive scratch child", () => {
+    // Recursive mkdir leaves an existing child's mode untouched; an empty
+    // 0777 child planted at the path must not survive as the backend's
+    // trusted working directory.
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
+    process.env.HYPHOS_SCRATCH = base;
+    try {
+      const dir = path.join(base, "hyphos-rewrite");
+      fs.mkdirSync(dir, 0o777);
+      expect(claudeScratchDir()).toBe(dir);
+      if (process.platform !== "win32") {
+        expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+      }
+    } finally {
+      delete process.env.HYPHOS_SCRATCH;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

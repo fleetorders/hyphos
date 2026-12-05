@@ -182,9 +182,31 @@ export function claudeScratchDir(): string {
   // owner-only, so an entry that fails this check was put there on purpose.
   // Resolved per call so an override set between calls takes effect.
   const scratch = claudeScratchPath();
-  const st = fs.lstatSync(scratch, { throwIfNoEntry: false });
   const uid =
     typeof process.getuid === "function" ? process.getuid() : undefined;
+  const override = process.env.HYPHOS_SCRATCH;
+  if (override) {
+    // The override parent decides where the trusted working directory lives:
+    // whoever controls it can replace or steer the child after every check
+    // below, so the parent is validated too, not just the child. statSync
+    // follows a symlinked override — what it points at is what gets used —
+    // and the parent must be the user's own and closed to group and other.
+    const ps = fs.statSync(override, { throwIfNoEntry: false });
+    if (
+      !ps ||
+      !ps.isDirectory() ||
+      (uid !== undefined && ps.uid !== uid) ||
+      (ps.mode & 0o022) !== 0
+    ) {
+      throw new Error(
+        "HYPHOS_SCRATCH is not a directory you control (yours alone, not " +
+          "group- or world-writable): " +
+          override +
+          " — point it at a folder of yours, then retry",
+      );
+    }
+  }
+  const st = fs.lstatSync(scratch, { throwIfNoEntry: false });
   if (st && (!st.isDirectory() || (uid !== undefined && st.uid !== uid))) {
     throw new Error(
       "claude backend scratch path is not a folder you own: " +
@@ -193,6 +215,11 @@ export function claudeScratchDir(): string {
     );
   }
   fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  // Recursive mkdir leaves an existing child's mode untouched, and a fresh
+  // mode can only be narrowed by the umask — so an existing permissive child
+  // is tightened here rather than trusted, closing it as the backend's
+  // working directory.
+  if (process.platform !== "win32") fs.chmodSync(scratch, 0o700);
   if (fs.readdirSync(scratch).length > 0) {
     fs.rmSync(scratch, { recursive: true, force: true });
     fs.mkdirSync(scratch, { recursive: true, mode: 0o700 });
