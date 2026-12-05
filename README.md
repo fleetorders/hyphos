@@ -52,10 +52,16 @@ npx hyphos rules --test       # self-test the deterministic enforcement rules
 ```
 
 To profile from the reference corpus only — writing that cannot have been
-agent-drafted — point the fingerprint stage at it: the reference output uses
-the `email-` / `chat-` / `tagged` file names the stage reads, so
-`HYPHOS_CORPUS=corpus/reference-pre-agent npx hyphos fingerprint` needs no
-copying.
+agent-drafted — point BOTH the corpus and the profiles at dedicated
+locations: the reference output uses the `email-` / `chat-` / `tagged` file
+names the fingerprint stage reads, so `HYPHOS_CORPUS=corpus/reference-pre-agent
+HYPHOS_PROFILES=profiles/reference npx hyphos fingerprint` needs no copying.
+Keep that dedicated profiles directory: running the reference build against
+your usual `profiles/` interleaves reference registers with full-corpus ones
+(`-recent` buckets included), and every later `rewrite` and `score` then
+offers registers from both builds as if they were one voice. Consumers of the
+reference voice carry the same variable — `HYPHOS_PROFILES=profiles/reference
+npx hyphos rewrite …`.
 
 Before `rewrite` works for a register, write its style guide by hand: copy
 [docs/styleguide-template.md](https://github.com/fleetorders/hyphos/blob/main/docs/styleguide-template.md) to
