@@ -140,4 +140,111 @@ describe("the fingerprint language split", () => {
       fs.existsSync(path.join(profiles, "chat-probe", "rhythm.json")),
     ).toBe(false);
   });
+
+  it("splits an untagged mixed row per paragraph, not by its majority", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    // Whole-record classification tagged a mixed record with its majority
+    // language, so the Greek paragraph's openers reached the English
+    // vocabulary profile. The split the ingests apply classifies each chunk
+    // with the language it is written in.
+    const english =
+      "the release went out this morning and the checks are green so far " +
+      "today across every environment we watch closely";
+    const profiles = setup({
+      "tagged.jsonl": [
+        JSON.stringify({
+          ts: "2019-01-01",
+          register: "editorial",
+          words: 600,
+          text: english + "\n\n" + greekText(18),
+        }),
+      ],
+    });
+    expect(runFingerprint()).toBe(0);
+
+    const fp = JSON.parse(
+      fs.readFileSync(
+        path.join(profiles, "editorial", "fingerprint.json"),
+        "utf8",
+      ),
+    );
+    const openers = (fp.top_sentence_openers as [string, number][])
+      .map(([w]) => w)
+      .join(" ");
+    expect(openers).toContain("the");
+    expect(openers).not.toContain("πρέπει");
+    const rhythm = JSON.parse(
+      fs.readFileSync(path.join(profiles, "editorial", "rhythm.json"), "utf8"),
+    );
+    expect(rhythm.signal).toContain("rhythm-only");
+    expect(rhythm.words).toBeGreaterThan(500);
+  });
+
+  it("withdraws the stale vocabulary profile when a register turns rhythm-only", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const profiles = setup({
+      "tagged.jsonl": [
+        JSON.stringify({
+          ts: "2019-01-01",
+          register: "editorial",
+          words: 12,
+          text: "the release went out this morning and the checks are green",
+        }),
+      ],
+    });
+    const dir = path.join(profiles, "editorial");
+    expect(runFingerprint()).toBe(0);
+    expect(fs.existsSync(path.join(dir, "fingerprint.json"))).toBe(true);
+    // A file the stage never writes (whatever it is named) sits beside the
+    // profiles, plus a stale typo catalog, when the register's material
+    // turns non-English.
+    fs.writeFileSync(path.join(dir, "notes.md"), "not a stage output");
+    fs.writeFileSync(path.join(dir, "typos.json"), '{"teh": "the"}');
+
+    const corpus = process.env.HYPHOS_CORPUS!;
+    fs.writeFileSync(
+      path.join(corpus, "tagged.jsonl"),
+      JSON.stringify({
+        ts: "2019-01-02",
+        register: "editorial",
+        words: 580,
+        text: greekText(18),
+      }) + "\n",
+    );
+    expect(runFingerprint()).toBe(0);
+
+    // The reclassified register offers rhythm only: the stale fingerprint
+    // and typo catalog would keep it scoreable against a profile the corpus
+    // no longer supports. The removal touches the files the stage writes;
+    // the file it never writes is left alone.
+    expect(fs.existsSync(path.join(dir, "rhythm.json"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "fingerprint.json"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "typos.json"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "notes.md"))).toBe(true);
+  });
+
+  it("keeps both profiles when a register has English and non-English material", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const profiles = setup({
+      "tagged.jsonl": [
+        JSON.stringify({
+          ts: "2019-01-01",
+          register: "editorial",
+          words: 12,
+          text: "the release went out this morning and the checks are green",
+        }),
+        JSON.stringify({
+          ts: "2019-01-02",
+          register: "editorial",
+          words: 580,
+          lang: "el",
+          text: greekText(18),
+        }),
+      ],
+    });
+    expect(runFingerprint()).toBe(0);
+    const dir = path.join(profiles, "editorial");
+    expect(fs.existsSync(path.join(dir, "fingerprint.json"))).toBe(true);
+    expect(fs.existsSync(path.join(dir, "rhythm.json"))).toBe(true);
+  });
 });

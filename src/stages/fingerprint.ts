@@ -15,7 +15,7 @@ import { Counter } from "../lib/counter.js";
 import { pyRound, mean, median } from "../lib/num.js";
 import { words, typoTokens, sentencesOf, recordYear } from "../lib/text.js";
 import { corpusDir, profilesDir } from "../lib/paths.js";
-import { detectLang } from "../lib/lang.js";
+import { splitByLang } from "../lib/lang.js";
 
 const PUNCT = [
   ".",
@@ -301,16 +301,21 @@ export function runFingerprint(): number {
     if (fs.existsSync(f)) {
       for (const o of readJsonl(f)) {
         const text = o["text"] as string;
+        const register = o["register"] as string;
         // The tag and salvage stages write no language tag; an untagged row
         // is classified here so a Greek essay lands in the rhythm bucket,
-        // not in the register's vocabulary profile.
-        const lang =
-          typeof o["lang"] === "string" ? o["lang"] : detectLang(text);
-        if (lang !== "en") {
-          push(rhythmBuckets, o["register"] as string, text);
+        // not in the register's vocabulary profile. Classification is per
+        // paragraph (the split the ingests apply), so a mixed record's
+        // minority language cannot ride along into the majority's profile.
+        if (typeof o["lang"] === "string") {
+          if (o["lang"] !== "en") push(rhythmBuckets, register, text);
+          else push(buckets, register, text);
           continue;
         }
-        push(buckets, o["register"] as string, text);
+        for (const [lang, chunk] of splitByLang(text)) {
+          if (lang !== "en") push(rhythmBuckets, register, chunk);
+          else push(buckets, register, chunk);
+        }
       }
     }
   }
@@ -330,18 +335,24 @@ export function runFingerprint(): number {
       if (stem.endsWith("-account")) stem = stem.slice(0, -8);
       const bucket = `${kind}-${stem}`;
       const text = o["text"] as string;
-      const lang = typeof o["lang"] === "string" ? o["lang"] : detectLang(text);
-      if (lang !== "en") {
-        // Rhythm-only for every register, not chat alone: a non-English mail
-        // row used to be dropped outright and a non-English essay row used
-        // to reach the vocabulary profile — both against the language rule.
-        push(rhythmBuckets, bucket, text);
-        continue;
-      }
-      push(buckets, bucket, text);
-      const y = recordYear(String(o["ts"] ?? ""));
-      if (y !== null && y < 2023) push(buckets, `${bucket}-pre2023`, text);
-      else if (y !== null && y >= 2024) push(buckets, `${bucket}-recent`, text);
+      const fileChunk = (lang: string, chunk: string): void => {
+        if (lang !== "en") {
+          // Rhythm-only for every register, not chat alone: a non-English
+          // mail row used to be dropped outright and a non-English essay row
+          // used to reach the vocabulary profile — both against the language
+          // rule.
+          push(rhythmBuckets, bucket, chunk);
+          return;
+        }
+        push(buckets, bucket, chunk);
+        const y = recordYear(String(o["ts"] ?? ""));
+        if (y !== null && y < 2023) push(buckets, `${bucket}-pre2023`, chunk);
+        else if (y !== null && y >= 2024)
+          push(buckets, `${bucket}-recent`, chunk);
+      };
+      if (typeof o["lang"] === "string") fileChunk(o["lang"], text);
+      else
+        for (const [lang, chunk] of splitByLang(text)) fileChunk(lang, chunk);
     }
   }
 
@@ -372,6 +383,15 @@ export function runFingerprint(): number {
   for (const [name, texts] of buckets) {
     const d = path.join(profiles, name);
     fs.mkdirSync(d, { recursive: true });
+    // A register that now yields a full profile and no rhythm-only one must
+    // stop offering the rhythm profile an earlier build wrote: scoring would
+    // read a profile the corpus no longer supports. (When this run produces
+    // both kinds — English and non-English material of one register — the
+    // rhythm profile below is live and stays.) The removal touches only the
+    // profile files this stage itself writes; anything else in the register
+    // directory stays as it is.
+    if (!rhythmBuckets.has(name))
+      fs.rmSync(path.join(d, "rhythm.json"), { force: true });
     const fp = fingerprint(texts);
     const { count: nTypos, catalog } = typoCatalog(texts);
     fp.typo_per_1k = pyRound((nTypos * 1000) / Math.max(fp.words, 1), 2);
@@ -393,6 +413,16 @@ export function runFingerprint(): number {
     if (totalWords < 500) continue;
     const d = path.join(profiles, name);
     fs.mkdirSync(d, { recursive: true });
+    // A register reclassified as rhythm-only must not keep offering its
+    // previous vocabulary profile: the stale fingerprint would keep the
+    // register scoreable against a profile the corpus no longer supports.
+    // When this run also produces the register's full profile (English
+    // material beside the non-English), that profile is live and stays.
+    // The removal touches only the profile files this stage itself writes.
+    if (!buckets.has(name)) {
+      fs.rmSync(path.join(d, "fingerprint.json"), { force: true });
+      fs.rmSync(path.join(d, "typos.json"), { force: true });
+    }
     const r = rhythmOnly(fingerprint(texts));
     fs.writeFileSync(path.join(d, "rhythm.json"), dumpJson(r));
     const sl = r["sentence_len"] as { p50: number };
