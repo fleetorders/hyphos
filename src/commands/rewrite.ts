@@ -181,22 +181,27 @@ export function claudeScratchDir(): string {
   // backend would run where someone else chose. Every parent of the path is
   // owner-only, so an entry that fails this check was put there on purpose.
   // Resolved per call so an override set between calls takes effect.
-  const scratch = claudeScratchPath();
   const uid =
     typeof process.getuid === "function" ? process.getuid() : undefined;
+  // The Unix ownership and mode checks below mean nothing on Windows (chmod
+  // maps to the read-only bit at best; there is no uid), so they run on Unix
+  // alone rather than pretending to establish privacy they cannot.
+  const unix = process.platform !== "win32";
   const override = process.env.HYPHOS_SCRATCH;
+  let scratch = claudeScratchPath();
   if (override) {
     // The override parent decides where the trusted working directory lives:
     // whoever controls it can replace or steer the child after every check
     // below, so the parent is validated too, not just the child. statSync
     // follows a symlinked override — what it points at is what gets used —
-    // and the parent must be the user's own and closed to group and other.
+    // and the parent must be the user's own and closed to group and other
+    // (on Unix; on Windows the operator vouches for the folder, see above).
     const ps = fs.statSync(override, { throwIfNoEntry: false });
     if (
       !ps ||
       !ps.isDirectory() ||
-      (uid !== undefined && ps.uid !== uid) ||
-      (ps.mode & 0o022) !== 0
+      (unix && uid !== undefined && ps.uid !== uid) ||
+      (unix && (ps.mode & 0o022) !== 0)
     ) {
       throw new Error(
         "HYPHOS_SCRATCH is not a directory you control (yours alone, not " +
@@ -205,6 +210,13 @@ export function claudeScratchDir(): string {
           " — point it at a folder of yours, then retry",
       );
     }
+    // Pin the directory that was validated. statSync followed symlinks, so
+    // what passed the checks is the directory realpath names, not the
+    // override entry itself; deriving the scratch child from the resolved
+    // path means the cleanup and the backend startup below operate on the
+    // directory that was validated, and replacing the override entry after
+    // validation cannot redirect them somewhere else.
+    if (unix) scratch = path.join(fs.realpathSync(override), "hyphos-rewrite");
   }
   const st = fs.lstatSync(scratch, { throwIfNoEntry: false });
   if (st && (!st.isDirectory() || (uid !== undefined && st.uid !== uid))) {

@@ -16,6 +16,17 @@ import { claudeScratchDir } from "../src/commands/rewrite.js";
  */
 
 describe("claudeScratchDir", () => {
+  /**
+   * The scratch child under a validated override: derived from the override's
+   * RESOLVED path, because validation follows symlinks — the directory that
+   * passed the checks is the one realpath names, and that is the one cleanup
+   * and the backend's working directory must operate on.
+   */
+  const resolved = (base: string): string =>
+    process.platform === "win32"
+      ? path.join(base, "hyphos-rewrite")
+      : path.join(fs.realpathSync(base), "hyphos-rewrite");
+
   it("returns the same path on every call", () => {
     expect(claudeScratchDir()).toBe(claudeScratchDir());
   });
@@ -42,7 +53,7 @@ describe("claudeScratchDir", () => {
     // override names a parent; the guarded path is its hyphos-rewrite child.
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
     process.env.HYPHOS_SCRATCH = base;
-    const dir = path.join(base, "hyphos-rewrite");
+    const dir = resolved(base);
     try {
       claudeScratchDir();
       const decoy = fs.mkdtempSync(path.join(base, "decoy-"));
@@ -60,6 +71,33 @@ describe("claudeScratchDir", () => {
     }
   });
 
+  it("works through a symlinked override, pinned to what it points at", () => {
+    // Validation follows a symlinked override, so the scratch must live in
+    // the target, named by its resolved path — not re-derived from the link
+    // on every later use, where replacing the link could redirect cleanup
+    // and the backend's working directory after the checks passed.
+    const target = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-t-"));
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-b-"));
+    const link = path.join(base, "override-link");
+    fs.symlinkSync(target, link);
+    process.env.HYPHOS_SCRATCH = link;
+    try {
+      const dir = claudeScratchDir();
+      expect(dir).toBe(resolved(target));
+      expect(fs.existsSync(path.join(target, "hyphos-rewrite"))).toBe(true);
+      // Stale contents clear in the validated directory, and nothing lands
+      // beside the link itself.
+      fs.writeFileSync(path.join(dir, "CLAUDE.md"), "stale");
+      claudeScratchDir();
+      expect(fs.readdirSync(dir)).toEqual([]);
+      expect(fs.readdirSync(base)).toEqual(["override-link"]);
+    } finally {
+      delete process.env.HYPHOS_SCRATCH;
+      fs.rmSync(base, { recursive: true, force: true });
+      fs.rmSync(target, { recursive: true, force: true });
+    }
+  });
+
   it("never clears anything but its own child under a relocated parent", () => {
     // The override names a parent the operator may keep other things in; an
     // unrelated file beside the scratch child must survive initialization
@@ -69,7 +107,7 @@ describe("claudeScratchDir", () => {
     process.env.HYPHOS_SCRATCH = base;
     try {
       const dir = claudeScratchDir();
-      expect(dir).toBe(path.join(base, "hyphos-rewrite"));
+      expect(dir).toBe(resolved(base));
       expect(fs.existsSync(path.join(base, "operators-notes.txt"))).toBe(true);
       fs.writeFileSync(path.join(dir, "CLAUDE.md"), "stale");
       claudeScratchDir();
@@ -87,15 +125,20 @@ describe("claudeScratchDir", () => {
     // refused before anything runs in it. (Ownership by another account
     // cannot be staged from a test; the writable-mode check fires first in
     // that case too, since a foreign owner's folder passes no check here.)
+    // The mode assertions are Unix-only: Windows cannot express the
+    // difference between 0770 and 0700, so there the parent is accepted as
+    // the operator's own responsibility instead of checked.
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
     process.env.HYPHOS_SCRATCH = base;
     try {
-      fs.chmodSync(base, 0o770); // group-writable
-      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
-      fs.chmodSync(base, 0o777); // world-writable
-      expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
-      fs.chmodSync(base, 0o700); // the user's alone again
-      expect(claudeScratchDir()).toBe(path.join(base, "hyphos-rewrite"));
+      if (process.platform !== "win32") {
+        fs.chmodSync(base, 0o770); // group-writable
+        expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+        fs.chmodSync(base, 0o777); // world-writable
+        expect(() => claudeScratchDir()).toThrow(/not a directory you control/);
+        fs.chmodSync(base, 0o700); // the user's alone again
+      }
+      expect(claudeScratchDir()).toBe(resolved(base));
     } finally {
       delete process.env.HYPHOS_SCRATCH;
       fs.rmSync(base, { recursive: true, force: true });
@@ -121,11 +164,12 @@ describe("claudeScratchDir", () => {
   it("tightens a pre-existing permissive scratch child", () => {
     // Recursive mkdir leaves an existing child's mode untouched; an empty
     // 0777 child planted at the path must not survive as the backend's
-    // trusted working directory.
+    // trusted working directory. (The mode assertion is Unix-only — Windows
+    // cannot express it.)
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-test-"));
     process.env.HYPHOS_SCRATCH = base;
     try {
-      const dir = path.join(base, "hyphos-rewrite");
+      const dir = path.join(resolved(base));
       fs.mkdirSync(dir, 0o777);
       expect(claudeScratchDir()).toBe(dir);
       if (process.platform !== "win32") {
