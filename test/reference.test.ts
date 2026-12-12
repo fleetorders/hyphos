@@ -326,7 +326,7 @@ describe("the reference corpus rebuild", () => {
     expect(run(dir)).toBe(0);
     const prov = provenance(dir);
     expect(prov.cutoff).toBe(2023);
-    expect(prov.exclusionRule).toHaveLength(6);
+    expect(prov.exclusionRule).toHaveLength(7);
     expect(prov.registers[0].dateRange).toEqual({
       min: "2016-02-01",
       max: "2022-11-30",
@@ -471,6 +471,172 @@ describe("the reference corpus rebuild", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("never replaces an existing build with zero-byte source files", () => {
+    // An ingest that found nothing writes an empty output; counting that
+    // file as discovery used to pass the guard and publish empty registers
+    // over a populated build.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "the one record" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    fs.writeFileSync(path.join(dir, "email-sent.jsonl"), "");
+    const { code, stderr } = runCapturing(dir);
+    expect(code).toBe(1);
+    expect(stderr).toContain("no source files discovered");
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "the one record",
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("recovers a build stranded mid-swap before deciding anything else", () => {
+    // A crash between moving the published build aside and renaming the
+    // staging directory in strands the only copy under .prev-<id>; the next
+    // run recovers it first, so the empty-discovery guard protects it too.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "stranded record" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev-x1"));
+    fs.rmSync(path.join(dir, "email-sent.jsonl"));
+    const { code, stderr } = runCapturing(dir);
+    expect(code).toBe(1);
+    expect(stderr).toContain("no source files discovered");
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "stranded record",
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("sweeps only its own stale directories, never a user's backup", () => {
+    // The crash-leftover sweep once matched by filename prefix alone, so a
+    // manual backup sharing the naming scheme was deleted for being old.
+    // Directories without the stage's run marker are never touched;
+    // marked ones older than an hour still are.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "once" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const old = new Date(Date.now() - 2 * 3600_000);
+
+    const backup = path.join(dir, "reference-pre-agent.prev-manual-backup");
+    fs.mkdirSync(backup);
+    fs.writeFileSync(path.join(backup, "precious.jsonl"), "a manual backup\n");
+    fs.utimesSync(backup, old, old);
+
+    const stale = path.join(dir, "reference-pre-agent.staging-deadrun");
+    fs.mkdirSync(stale);
+    fs.writeFileSync(path.join(stale, ".hyphos-reference-run"), "deadrun\n");
+    fs.utimesSync(stale, old, old);
+
+    expect(run(dir)).toBe(0);
+    expect(fs.readdirSync(backup)).toEqual(["precious.jsonl"]);
+    expect(fs.existsSync(stale)).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("never captures a user's backup while recovering a stranded build", () => {
+    // Recovery picks the newest MARKED aside directory only: a manual backup
+    // that happens to share the naming scheme is not promoted to the
+    // published build, and not touched either.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "the stage's own build" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const backup = path.join(dir, "reference-pre-agent.prev-manual-backup");
+    fs.mkdirSync(backup);
+    fs.writeFileSync(path.join(backup, "precious.jsonl"), "a manual backup\n");
+    // No output directory at all: the stage's build was stranded mid-swap.
+    fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev-x9"));
+    expect(run(dir)).toBe(0);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "the stage's own build",
+    ]);
+    expect(fs.readdirSync(backup)).toEqual(["precious.jsonl"]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("applies the same UTC rule to mail dates, offset-free included", () => {
+    // Offset-free mail headers used to fall to the host's timezone (kept on
+    // a UTC+2 host, cut on UTC) and impossible ones rolled over; both now
+    // resolve exactly as ISO timestamps do.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "1 Jan 2023 00:30:00", text: "offset-free cut" }),
+      rec({ ts: "Tue, 31 Dec 2022 19:30:00 -0500", text: "offset cut" }),
+      rec({ ts: "Fri, 31 Feb 2021 10:00:00 +0000", text: "impossible" }),
+      rec({ ts: "Fri, 01 Nov 2019 09:41:11 +0100", text: "mail kept" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual(["mail kept"]);
+    const prov = provenance(dir);
+    expect(prov.registers[0].excluded.dateCutoff).toBe(2);
+    expect(prov.registers[0].excluded.undated).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("admits Teams rows only from the reviewed set, whatever the filename", () => {
+    // A chat file named anything at all can carry rows whose source names
+    // teams; with the reviewed set file absent, such rows are excluded and
+    // counted rather than entering the build.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "chat-archive.jsonl", [
+      rec({
+        ts: "2021-01-01",
+        source: "chat:teams",
+        text: "teams row in another file",
+      }),
+      rec({
+        ts: "2021-01-02",
+        source: "chat:facebook",
+        text: "ordinary chat row",
+      }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const chat = readLines(dir, OUT.chat);
+    expect(chat.map((o) => o.text)).toEqual(["ordinary chat row"]);
+    const prov = provenance(dir);
+    expect(prov.registers[1].excluded.unreviewedTeams).toBe(1);
+    expect(prov.exclusionRule[6]).toContain("was absent");
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("splits an untagged mixed-language record into tagged chunks", () => {
+    // Whole-text classification tagged a mixed record with its majority
+    // language and let the minority's vocabulary ride along; the per-
+    // paragraph split (the one the ingests apply) tags each chunk with the
+    // language it is written in.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    const greek =
+      "πρέπει να δούμε το θέμα ξανά και να αποφασίσουμε τι θα κάνουμε με το " +
+      "σχέδιο που συζητήσαμε χθες το βράδυ για την επόμενη χρονιά ώστε να " +
+      "είμαστε έτοιμοι για ό,τι ακολουθεί";
+    const english =
+      "the release went out this morning and the checks are green so far " +
+      "today across every environment we watch";
+    writeJsonl(dir, "tagged.jsonl", [
+      JSON.stringify({
+        ts: "2019-01-01",
+        register: "editorial",
+        words: 45,
+        text: english + "\n\n" + greek,
+      }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const essay = readLines(dir, OUT.essay);
+    expect(essay).toHaveLength(2);
+    expect(essay[0]!.lang).toBe("en");
+    expect(essay[0]!.text).toBe(english);
+    expect(essay[1]!.lang).toBe("el");
+    expect(essay[1]!.text).toBe(greek);
+    expect(essay[0]!.words).toBe(String(essay[0]!.text).split(/\s+/).length);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("replaces the previous build whole: registers and provenance describe one run", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
     writeJsonl(dir, "email-sent.jsonl", [
@@ -563,7 +729,7 @@ describe("the reference corpus rebuild", () => {
     // No reviewed set exists, and an ordinary chat export filled the chat
     // register alone: the provenance must not claim a reviewed owner-only
     // set for material no review ever saw.
-    const absent = provenance(dir).exclusionRule[5];
+    const absent = provenance(dir).exclusionRule[6];
     expect(absent).toContain("teams-review/voice.jsonl");
     expect(absent).toContain("was absent");
 
@@ -572,7 +738,7 @@ describe("the reference corpus rebuild", () => {
       rec({ ts: "2021-02-01", source: "chat:teams", text: "reviewed row" }),
     ]);
     expect(run(dir)).toBe(0);
-    expect(provenance(dir).exclusionRule[5]).toContain(
+    expect(provenance(dir).exclusionRule[6]).toContain(
       "reviewed owner-only set",
     );
     fs.rmSync(dir, { recursive: true, force: true });

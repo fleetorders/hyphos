@@ -41,15 +41,19 @@
  *    different exports speaks once too.
  * 5. authorship — enforced upstream, asserted here: mail keeps only the
  *    dominant sender; the Teams voice set is owner-only, with third-party
- *    rows held back by its review pass. The provenance records which chat
- *    authorship check actually applied — it never claims a reviewed set a
- *    build was made without.
+ *    rows held back by its review pass. Teams-sourced chat rows are
+ *    admissible only from the reviewed set, whatever file they arrive in;
+ *    anywhere else they are excluded and counted as unreviewed-teams. The
+ *    provenance records which chat authorship check actually applied — it
+ *    never claims a reviewed set a build was made without.
  *
  * Non-English records are kept and language-tagged: per the engine's language
  * invariant they contribute rhythm and register signal only, never vocabulary.
  * A record arriving without a `lang` tag is tagged here before it is written,
  * so nothing leaves the stage without the tag downstream consumers need to
- * keep it out of vocabulary work.
+ * keep it out of vocabulary work. Untagged records are split per paragraph
+ * (the same split the ingests apply), so a mixed record's minority language
+ * is tagged as its own chunk instead of riding along in the majority's.
  *
  * Writes `<corpus>/reference-pre-agent/`: `email-reference.jsonl` and
  * `chat-reference.jsonl` (the `email-` / `chat-` prefixes the fingerprint
@@ -63,21 +67,33 @@
  * every register has succeeded, so a failed rebuild never leaves register
  * files and provenance describing different runs — and two overlapping
  * rebuilds can never publish one run's manifest beside another run's files.
- * An empty discovery never replaces an existing build. The directory and
- * files are owner-only on Unix (0700 / 0600), because they carry the user's
- * private writing; Windows does not apply Unix modes, and the provenance
- * says so rather than claiming a guarantee the platform does not have.
- * Stdout is aggregates only — counts and date ranges, never record text.
+ * An empty discovery never replaces an existing build, and a zero-byte
+ * source file is no discovery at all. Every directory the stage creates
+ * carries a run-marker file, which is the only evidence cleanup and crash
+ * recovery accept that a sibling directory is this stage's own. The
+ * directory and files are owner-only on Unix (0700 / 0600), because they
+ * carry the user's private writing; Windows does not apply Unix modes, and
+ * the provenance says so rather than claiming a guarantee the platform does
+ * not have. Stdout is aggregates only — counts and date ranges, never
+ * record text.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { corpusDir } from "../lib/paths.js";
 import { dropNearDuplicates } from "../lib/dedupe.js";
-import { detectLang } from "../lib/lang.js";
+import { splitByLang } from "../lib/lang.js";
+import { recordDay, words as wordsOf } from "../lib/text.js";
 
 /** The default first year of the agent era; the fingerprint stage splits here too. */
 const DEFAULT_CUTOFF = 2023;
 const OUT_DIR = "reference-pre-agent";
+/**
+ * Evidence that this stage created a sibling directory (staging, or a build
+ * moved aside mid-swap). Cleanup and crash recovery only ever touch
+ * directories carrying it: a user's manual backup that happens to share the
+ * naming scheme is not this stage's to delete or capture.
+ */
+const RUN_MARKER = ".hyphos-reference-run";
 /**
  * Fixed sibling names an earlier version staged under. Recovered or cleared
  * by every rebuild now: a failed swap back then could leave the only
@@ -92,67 +108,6 @@ const OUT_FILES: Record<string, string> = {
   chat: "chat-reference.jsonl",
   essay: "tagged.jsonl",
 };
-
-/**
- * The date a timestamp was written on, as `YYYY-MM-DD`, or null.
- *
- * Two rules keep the returned day trustworthy and host-independent:
- * - An ISO-shaped timestamp is validated as a calendar date: `2022-02-31`
- *   would otherwise roll over to March 3 inside the provenance, so it
- *   resolves to no day and the record counts as undated, never mis-dated.
- * - A timestamp carrying no offset is read as UTC, not host-local time. The
- *   cutoff and the date range both speak UTC days, so the same record must
- *   land on the same side of the cutoff on every machine, whatever the
- *   host's timezone.
- */
-function recordDate(ts: unknown): string | null {
-  const t = String(ts ?? "").trim();
-  if (!t) return null;
-  // Epoch seconds and milliseconds, as the chat sources write.
-  if (/^\d{10}$/.test(t)) return isoDay(Number(t) * 1000);
-  if (/^\d{13}$/.test(t)) return isoDay(Number(t));
-  // ISO-8601, validated field by field before Date ever sees it.
-  const iso =
-    /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.exec(
-      t,
-    );
-  if (iso) {
-    const y = Number(iso[1]);
-    const mo = Number(iso[2]);
-    const d = Number(iso[3]);
-    if (mo < 1 || mo > 12) return null;
-    // Day 0 of the next month is the last day of this one.
-    if (d < 1 || d > new Date(Date.UTC(y, mo, 0)).getUTCDate()) return null;
-    if (iso[4] !== undefined) {
-      if (Number(iso[4]) > 23 || Number(iso[5]) > 59) return null;
-      if (iso[6] !== undefined && Number(iso[6]) > 59) return null;
-    }
-    if (iso[7] === undefined || iso[7] === "Z") {
-      // No offset (or Z): read as UTC — see the note above.
-      return isoDay(
-        Date.UTC(
-          y,
-          mo - 1,
-          d,
-          Number(iso[4] ?? 0),
-          Number(iso[5] ?? 0),
-          Number(iso[6] ?? 0),
-        ),
-      );
-    }
-    // An explicit offset: Date applies it, and the calendar check above has
-    // already ruled out a rolled-over day.
-    const p = new Date(t).getTime();
-    return Number.isNaN(p) ? null : isoDay(p);
-  }
-  // RFC-5322 and anything else parse directly.
-  const d2 = new Date(t);
-  return Number.isNaN(d2.getTime()) ? null : isoDay(d2.getTime());
-}
-
-function isoDay(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
 
 interface RegisterTally {
   records: number;
@@ -170,6 +125,8 @@ interface Excluded {
   aiMarker: number;
   duplicates: number;
   duplicateWords: number;
+  /** Teams-sourced chat rows read outside the reviewed owner-only set. */
+  unreviewedTeams: number;
 }
 
 /** One surviving candidate row, carrying the file it came from for the provenance. */
@@ -192,11 +149,23 @@ function emptyExcluded(): Excluded {
     aiMarker: 0,
     duplicates: 0,
     duplicateWords: 0,
+    unreviewedTeams: 0,
   };
 }
 
 function bump(m: Map<string, number>, k: string): void {
   m.set(k, (m.get(k) ?? 0) + 1);
+}
+
+/**
+ * A file with no bytes is not a source: an ingest that found nothing writes
+ * an empty output, and counting it as discovery let a rebuild replace a
+ * populated build with empty registers. Missing entries count as empty too
+ * (a file that vanished between listing and stat is not material either).
+ */
+function nonEmpty(p: string): boolean {
+  const st = fs.statSync(p, { throwIfNoEntry: false });
+  return st !== undefined && st.size > 0;
 }
 
 /**
@@ -206,7 +175,8 @@ function bump(m: Map<string, number>, k: string): void {
  * was reviewed from is never read: with the review absent it would pour
  * unreviewed, other-participant writing into a corpus whose provenance
  * claims an owner-only chat set, and with the review present it would count
- * every message twice.
+ * every message twice. A zero-byte file is not a source at all (see
+ * {@link nonEmpty}), so an empty ingest cannot pass for discovery.
  */
 export function sourcesFor(corpus: string): {
   email: string[];
@@ -218,24 +188,41 @@ export function sourcesFor(corpus: string): {
     listing
       .filter((f) => f.startsWith(prefix) && f.endsWith(".jsonl"))
       .sort()
-      .map((f) => path.join(corpus, f));
+      .map((f) => path.join(corpus, f))
+      .filter(nonEmpty);
 
   const email = top("email-");
   const reviewed = path.join(corpus, "teams-review", "voice.jsonl");
-  const chat = fs.existsSync(reviewed)
+  const chat = nonEmpty(reviewed)
     ? [reviewed, ...top("chat-").filter((f) => !f.endsWith("chat-teams.jsonl"))]
     : top("chat-").filter((f) => !f.endsWith("chat-teams.jsonl"));
   const essay = ["tagged.jsonl", "salvaged.jsonl"]
     .map((f) => path.join(corpus, f))
-    .filter((f) => fs.existsSync(f));
+    .filter(nonEmpty);
   return { email, chat, essay };
+}
+
+/**
+ * Whether a record's source names the Teams chat export, derived the same
+ * way the fingerprint stage derives its bucket stems (account suffixed
+ * exports collapse to the plain stem).
+ */
+function teamsSourced(o: Record<string, unknown>): boolean {
+  const src = typeof o["source"] === "string" ? o["source"] : "";
+  let stem = src.split(/:(.*)/s)[1] ?? "";
+  if (stem.endsWith("-account")) stem = stem.slice(0, -8);
+  return stem === "teams";
 }
 
 /**
  * One register's selection pass: keep the records that survive the exclusion
  * rule, written as jsonl lines, plus the tallies the provenance reports.
  * `filter` optionally narrows by record (the essay register reads only the
- * editorial-tagged rows of its sources).
+ * editorial-tagged rows of its sources). `reviewedChatPath`, when given, is
+ * the ONLY file Teams-sourced chat rows may come from (the reviewed
+ * owner-only set); rows naming any other source pass, and Teams-sourced rows
+ * anywhere else are excluded and counted, so the manifest's authorship claim
+ * stays true whatever a source file calls itself.
  *
  * The pass is pure — it writes nothing — so a failure anywhere in it (a
  * source that cannot be read, a row that cannot be parsed) aborts the whole
@@ -247,6 +234,7 @@ function selectRegister(
   files: string[],
   cutoff: number,
   filter: ((o: Record<string, unknown>) => boolean) | null,
+  reviewedChatPath?: string,
 ): {
   lines: string[];
   tally: RegisterTally;
@@ -294,7 +282,15 @@ function selectRegister(
         excluded.malformed++;
         continue;
       }
-      const d = recordDate(o["ts"]);
+      if (
+        reviewedChatPath !== undefined &&
+        f !== reviewedChatPath &&
+        teamsSourced(o)
+      ) {
+        excluded.unreviewedTeams++;
+        continue;
+      }
+      const d = recordDay(o["ts"]);
       const y = d === null ? null : Number(d.slice(0, 4));
       if (y === null) {
         excluded.undated++;
@@ -309,15 +305,20 @@ function selectRegister(
         continue;
       }
       // Nothing leaves the stage without the tag that keeps non-English
-      // writing out of vocabulary work downstream.
+      // writing out of vocabulary work downstream. A row that arrived
+      // untagged is split per paragraph, as the ingests split what they
+      // write: whole-text classification tagged a mixed record with its
+      // majority language and let the minority's vocabulary ride along.
       if (typeof o["lang"] !== "string") {
-        o["lang"] = detectLang(text);
-        items.push({
-          file: f,
-          line: JSON.stringify(o),
-          text,
-          words: Number(o["words"] ?? 0),
-        });
+        for (const [lang, chunk] of splitByLang(text)) {
+          const c = { ...o, text: chunk, lang, words: wordsOf(chunk).length };
+          items.push({
+            file: f,
+            line: JSON.stringify(c),
+            text: chunk,
+            words: c.words,
+          });
+        }
       } else {
         items.push({
           file: f,
@@ -350,7 +351,7 @@ function selectRegister(
     tally.records++;
     tally.words += Number(o["words"] ?? 0);
     if (typeof o["lang"] === "string") bump(tally.langs, o["lang"]);
-    const d = recordDate(o["ts"]);
+    const d = recordDay(o["ts"]);
     if (d && (tally.min === null || d < tally.min)) tally.min = d;
     if (d && (tally.max === null || d > tally.max)) tally.max = d;
   }
@@ -450,24 +451,56 @@ export function runReference(argv: string[]): number {
     return 1;
   }
 
+  // Recover a stranded build before anything else, so the empty-discovery
+  // guard below protects it too. The old fixed-name scheme could orphan the
+  // only surviving copy in `.prev`; the unique-name swap can strand one in
+  // `.prev-<id>` when a crash lands between moving the published build aside
+  // and renaming the staging directory in. Only marker-carrying directories
+  // are candidates: a user's manual backup that happens to share the naming
+  // scheme is not this stage's to capture.
+  const out = path.join(corpus, OUT_DIR);
+  if (!fs.existsSync(out)) {
+    if (fs.existsSync(path.join(corpus, LEGACY_PREVIOUS))) {
+      fs.renameSync(path.join(corpus, LEGACY_PREVIOUS), out);
+    } else {
+      let best: { name: string; mtime: number } | null = null;
+      for (const f of fs.readdirSync(corpus)) {
+        if (!f.startsWith(`${OUT_DIR}.prev-`)) continue;
+        const p = path.join(corpus, f);
+        if (!fs.existsSync(path.join(p, RUN_MARKER))) continue;
+        const st = fs.statSync(p, { throwIfNoEntry: false });
+        if (st === undefined) continue;
+        if (best === null || st.mtimeMs > best.mtime)
+          best = { name: f, mtime: st.mtimeMs };
+      }
+      if (best !== null) fs.renameSync(path.join(corpus, best.name), out);
+    }
+  }
+  fs.rmSync(path.join(corpus, LEGACY_PREVIOUS), {
+    recursive: true,
+    force: true,
+  });
+  fs.rmSync(path.join(corpus, LEGACY_STAGING), {
+    recursive: true,
+    force: true,
+  });
+
   const { email, chat, essay } = sourcesFor(corpus);
   // An empty discovery is nearly always operator error — the wrong corpus
-  // dir, the sources moved aside — and rebuilding from it would replace a
-  // real build with empty registers, so an existing build is never replaced
-  // by nothing. A first build into an empty corpus stays allowed: the empty
-  // registers then document that there was nothing to find.
-  if (
-    email.length + chat.length + essay.length === 0 &&
-    fs.existsSync(path.join(corpus, OUT_DIR))
-  ) {
+  // dir, the sources moved aside, an ingest that wrote nothing — and
+  // rebuilding from it would replace a real build with empty registers, so
+  // an existing build is never replaced by nothing. A zero-byte source file
+  // is not discovery (see sourcesFor), and neither is a corpus left with no
+  // source at all. A first build into an empty corpus stays allowed: the
+  // empty registers then document that there was nothing to find.
+  if (email.length + chat.length + essay.length === 0 && fs.existsSync(out)) {
     process.stderr.write(
       `reference: no source files discovered under ${corpus} — an existing reference build is never replaced by an empty discovery; nothing written\n`,
     );
     return 1;
   }
-  const reviewedChatSetPresent = fs.existsSync(
-    path.join(corpus, "teams-review", "voice.jsonl"),
-  );
+  const reviewedVoice = path.join(corpus, "teams-review", "voice.jsonl");
+  const reviewedChatSetPresent = chat.includes(reviewedVoice);
   if (
     !reviewedChatSetPresent &&
     fs.existsSync(path.join(corpus, "chat-teams.jsonl"))
@@ -480,10 +513,19 @@ export function runReference(argv: string[]): number {
   const editorial = (o: Record<string, unknown>): boolean =>
     o["register"] === "editorial";
 
+  // Teams-sourced chat rows are admissible only from the reviewed owner-only
+  // set; with that set absent, no file is the reviewed one, so such rows are
+  // excluded wherever they appear (counted, never silently dropped).
+  const reviewedChatPath = reviewedChatSetPresent ? reviewedVoice : "";
   const registers = [
-    { name: "email", files: email, filter: null },
-    { name: "chat", files: chat, filter: null },
-    { name: "essay", files: essay, filter: editorial },
+    { name: "email", files: email, filter: null, reviewed: undefined },
+    {
+      name: "chat",
+      files: chat,
+      filter: null,
+      reviewed: reviewedChatPath,
+    },
+    { name: "essay", files: essay, filter: editorial, reviewed: undefined },
   ];
 
   // Select every register before touching any output: the pass is pure, so a
@@ -495,7 +537,10 @@ export function runReference(argv: string[]): number {
   }[] = [];
   try {
     for (const reg of registers) {
-      built.push({ ...reg, r: selectRegister(reg.files, cutoff, reg.filter) });
+      built.push({
+        ...reg,
+        r: selectRegister(reg.files, cutoff, reg.filter, reg.reviewed),
+      });
     }
   } catch (e) {
     process.stderr.write(
@@ -518,7 +563,7 @@ export function runReference(argv: string[]): number {
       `reference/${b.name}: kept ${b.r.tally.records} records, ${b.r.tally.words} words, dates ${range}${note}\n`,
     );
     process.stdout.write(
-      `  excluded: date-cutoff ${b.r.excluded.dateCutoff}, undated ${b.r.excluded.undated}, malformed ${b.r.excluded.malformed}, ai-marker ${b.r.excluded.aiMarker}, duplicates ${b.r.excluded.duplicates} (${b.r.excluded.duplicateWords} words)\n`,
+      `  excluded: date-cutoff ${b.r.excluded.dateCutoff}, undated ${b.r.excluded.undated}, malformed ${b.r.excluded.malformed}, ai-marker ${b.r.excluded.aiMarker}, unreviewed-teams ${b.r.excluded.unreviewedTeams}, duplicates ${b.r.excluded.duplicates} (${b.r.excluded.duplicateWords} words)\n`,
     );
   }
 
@@ -536,7 +581,7 @@ export function runReference(argv: string[]): number {
     generated: new Date().toISOString(),
     cutoff,
     cutoffRationale:
-      "records dated in the agent era or later are excluded; the year is read from the UTC calendar day the date range reports, so the cutoff and the reported range interpret every timestamp the same way (the default year matches the fingerprint stage's -pre2023/-recent split); timestamps carrying no offset are read as UTC, and an impossible calendar date resolves to no day",
+      "records dated in the agent era or later are excluded; the year is read from the UTC calendar day the date range reports, so the cutoff and the reported range interpret every timestamp the same way (the default year matches the fingerprint stage's -pre2023/-recent split, which resolves years through the same day resolver); timestamps carrying no offset are read as UTC — ISO and RFC-5322 mail dates alike, so the same header decides the same way on every host — and an impossible calendar date resolves to no day",
     permissions: POSIX
       ? "owner-only (0700 directory, 0600 files)"
       : "Windows does not apply Unix owner-only modes; the files inherit the corpus directory's access list — restrict that folder",
@@ -545,7 +590,8 @@ export function runReference(argv: string[]): number {
       "undated: records whose timestamp resolves to no calendar day, or names an impossible one, are excluded — provenance needs a date",
       "malformed: lines that do not parse as a JSON object, or whose text is not a string, are excluded",
       "ai-marker: any text carrying an em-dash is excluded (pasted or AI-influenced text)",
-      "duplicates: near-duplicate compositions are reduced to the fullest copy, across files",
+      "unreviewed-teams: chat rows whose source names teams are admissible only from the reviewed owner-only set (teams-review/voice.jsonl); anywhere else they are excluded and counted, whatever the file is named",
+      "duplicates: near-duplicate compositions are reduced to the fullest clean copy, across files",
       authorshipRule,
     ],
     languageRule:
@@ -560,27 +606,12 @@ export function runReference(argv: string[]): number {
   // renamed whole, and a manifest can never describe another run's files.
   // The published build is moved aside under a name unique to this run and
   // restored if the swap fails, so a half-finished rebuild never leaves the
-  // corpus without its reference directory.
-  const out = path.join(corpus, OUT_DIR);
-  // Recover a build the previous fixed-name scheme could orphan: a failed
-  // final rename left the only surviving copy in .prev with no published
-  // directory, and the next attempt then deleted it. Put it back first.
-  if (
-    !fs.existsSync(out) &&
-    fs.existsSync(path.join(corpus, LEGACY_PREVIOUS))
-  ) {
-    fs.renameSync(path.join(corpus, LEGACY_PREVIOUS), out);
-  }
-  fs.rmSync(path.join(corpus, LEGACY_PREVIOUS), {
-    recursive: true,
-    force: true,
-  });
-  fs.rmSync(path.join(corpus, LEGACY_STAGING), {
-    recursive: true,
-    force: true,
-  });
-
+  // corpus without its reference directory. Every directory this stage
+  // creates carries the run marker, which is what later cleanup and crash
+  // recovery go by: a sibling sharing the naming scheme without it is
+  // someone else's directory and is never touched.
   const staging = fs.mkdtempSync(path.join(corpus, `${OUT_DIR}.staging-`));
+  writePrivate(path.join(staging, RUN_MARKER), `${new Date().toISOString()}\n`);
   const unique = path.basename(staging).slice(`${OUT_DIR}.staging-`.length);
   const aside = path.join(corpus, `${OUT_DIR}.prev-${unique}`);
   let published = false;
@@ -597,7 +628,14 @@ export function runReference(argv: string[]): number {
     );
     writePrivate(path.join(staging, "PROVENANCE.md"), provenanceMarkdown(prov));
 
-    if (fs.existsSync(out)) fs.renameSync(out, aside);
+    if (fs.existsSync(out)) {
+      fs.renameSync(out, aside);
+      // A build first published before the marker existed carries none; plant
+      // one now that this stage owns the aside name, so a crash between here
+      // and the rename-in leaves a recoverable, sweepable directory.
+      if (!fs.existsSync(path.join(aside, RUN_MARKER)))
+        writePrivate(path.join(aside, RUN_MARKER), `${unique}\n`);
+    }
     try {
       fs.renameSync(staging, out);
     } catch (e) {
@@ -620,11 +658,14 @@ export function runReference(argv: string[]): number {
   }
 
   // Sweep crash leftovers from earlier runs: unique-named staging/aside
-  // directories a killed process never cleaned. Only directories older than
-  // an hour are swept — a rebuild takes seconds, so anything younger is a
-  // live concurrent run's private directory, and deleting it (or its aside,
-  // the only copy of the build it moved out of the way) is exactly the
-  // corruption the private names exist to prevent.
+  // directories a killed process never cleaned. Only directories carrying
+  // the run marker are swept, and only those older than an hour — a rebuild
+  // takes seconds, so anything younger is a live concurrent run's private
+  // directory, and deleting it (or its aside, the only copy of the build it
+  // moved out of the way) is exactly the corruption the private names exist
+  // to prevent. The marker is the evidence that the stage created the
+  // directory: without it, this sweep once deleted a user's manual backup
+  // that happened to share the filename prefix.
   const HOUR_MS = 3600_000;
   for (const f of fs.readdirSync(corpus)) {
     if (
@@ -634,7 +675,10 @@ export function runReference(argv: string[]): number {
       continue;
     }
     const p = path.join(corpus, f);
-    const age = Date.now() - fs.statSync(p).mtimeMs;
+    if (!fs.existsSync(path.join(p, RUN_MARKER))) continue;
+    const st = fs.statSync(p, { throwIfNoEntry: false });
+    if (st === undefined) continue;
+    const age = Date.now() - st.mtimeMs;
     if (Number.isFinite(age) && age > HOUR_MS) {
       fs.rmSync(p, { recursive: true, force: true });
     }
@@ -677,7 +721,7 @@ function provenanceMarkdown(prov: Record<string, unknown>): string {
       `- dates: ${range.min ?? "none"} .. ${range.max ?? "none"}`,
       `- languages: ${langs || "none"}`,
       `- sources (kept per file): ${sources || "none"}`,
-      `- excluded: date-cutoff ${excluded.dateCutoff}, undated ${excluded.undated}, malformed ${excluded.malformed}, ai-marker ${excluded.aiMarker}, duplicates ${excluded.duplicates} (${excluded.duplicateWords} words)`,
+      `- excluded: date-cutoff ${excluded.dateCutoff}, undated ${excluded.undated}, malformed ${excluded.malformed}, ai-marker ${excluded.aiMarker}, unreviewed-teams ${excluded.unreviewedTeams}, duplicates ${excluded.duplicates} (${excluded.duplicateWords} words)`,
       "",
     );
   }
