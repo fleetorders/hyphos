@@ -143,6 +143,82 @@ describe("dropNearDuplicateLines", () => {
     expect(r.kept).toHaveLength(1);
     expect(r.removed).toBe(1);
   });
+
+  it("keeps a resend whose UTC day falls in a later year off the original", () => {
+    // The resend's timestamp reads Dec 31 locally (leading field 2022) but
+    // January 1 2023 in UTC. The filing-year partition speaks UTC years —
+    // the same resolver the reference stage's cutoff uses — so the resend
+    // cannot share the original's partition, cannot displace it, and the
+    // reference corpus keeps the copy its own rule accepts.
+    const original = line("2022-06-01T12:00:00Z", LETTER, 30);
+    const resend = line(
+      "2022-12-31T19:30:00-05:00",
+      LETTER + " and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([original, resend]);
+    expect(r.kept).toHaveLength(2);
+    expect(r.removed).toBe(0);
+  });
+
+  it("keeps the clean copy when the fuller resend carries an em dash", () => {
+    // The fuller copy would win on length alone, but it carries the engine's
+    // AI marker and the reference stage rejects marked texts — keeping it
+    // would leave the composition with no copy the reference corpus accepts.
+    const clean = line("2021-03-01", LETTER, 30);
+    const marked = line(
+      "2021-03-02",
+      LETTER + " — and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([clean, marked]);
+    expect(r.kept).toHaveLength(1);
+    expect(JSON.parse(r.kept[0]!).text).toBe(LETTER);
+    expect(r.removed).toBe(1);
+  });
+
+  it("still keeps the fullest copy when every copy carries the marker", () => {
+    const short = line("2021-03-01", LETTER + " — tail", 31);
+    const full = line(
+      "2021-03-02",
+      LETTER + " — and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([short, full]);
+    expect(r.kept).toHaveLength(1);
+    expect(JSON.parse(r.kept[0]!).words).toBe(36);
+  });
+
+  it("returns survivors in input order when filing years interleave", () => {
+    // Per-year output arrays used to reorder records whose years interleave;
+    // survivors must come back filtered by original position.
+    const texts = [
+      "alpha record with enough words to clear the floor here",
+      "beta record with enough words to clear the floor here",
+      "gamma record with enough words to clear the floor here",
+      "delta record with enough words to clear the floor here",
+    ];
+    const lines = [
+      line("2020-01-01", texts[0]!, 12),
+      line("2021-01-01", texts[1]!, 12),
+      line("2020-01-02", texts[2]!, 12),
+      line("2021-01-02", texts[3]!, 12),
+    ];
+    const r = dropNearDuplicateLines(lines);
+    expect(r.kept).toEqual(lines);
+  });
+
+  it("survives a six-figure input without blowing the argument list", () => {
+    // The per-year survivor arrays used to be spread into one push — a
+    // spread argument is one argument, and 150k records in a year threw
+    // RangeError before a line was ever written.
+    const lines: string[] = [];
+    for (let i = 0; i < 150_000; i++)
+      lines.push(line("2020-01-01", "short habit number " + i, 3));
+    const r = dropNearDuplicateLines(lines);
+    expect(r.kept).toHaveLength(150_000);
+    expect(r.removed).toBe(0);
+  });
 });
 
 describe("shingles", () => {
