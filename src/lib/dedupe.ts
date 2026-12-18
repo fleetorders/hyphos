@@ -17,6 +17,7 @@
  *   original is the one deleted. Jaccard only fires when two texts are
  *   substantially the same text.
  */
+import { recordYear } from "./text.js";
 
 /** Below this many words, a repeat is a habit, not a filing artifact. */
 export const DEDUP_MIN_WORDS = 25;
@@ -28,12 +29,21 @@ export const DEDUP_THRESHOLD = 0.6;
  * matters because the comparison is quadratic and some records are enormous.
  */
 const LENGTH_RATIO = 0.6;
+/**
+ * The engine-wide AI marker (an em dash), as the curate and reference stages
+ * apply it: a text carrying it is treated as pasted or AI-influenced.
+ */
+const AI_MARKER = "—";
 
 /** Overlapping five-word runs, the unit of comparison. */
 export function shingles(text: string): Set<string> {
+  // Greek letters participate alongside Latin (the two scripts this engine's
+  // sources write): stripping them, like any other script, made a Greek text
+  // normalize to no words at all, so identical Greek compositions compared as
+  // two empties and every copy survived.
   const w = text
     .toLowerCase()
-    .replace(/[^a-z0-9 ]/g, " ")
+    .replace(/[^a-z0-9 Ͱ-Ͽἀ-῿]/g, " ")
     .split(/\s+/)
     .filter(Boolean);
   const out = new Set<string>();
@@ -59,7 +69,13 @@ export interface DedupeResult<T> {
  * Drop repeat copies of a composition, keeping the fullest one.
  *
  * The fullest copy is kept because a redraft is usually the longest of its set,
- * and because keeping the shortest would silently truncate the composition.
+ * and because keeping the shortest would silently truncate the composition —
+ * with one exception: a copy carrying the AI marker loses to a clean copy of
+ * the same composition whatever their lengths, because downstream stages
+ * (the reference corpus above all) reject marked texts, and letting one
+ * displace the clean original would leave the composition with no usable
+ * copy at all.
+ *
  * Order among the kept records is preserved.
  */
 export function dropNearDuplicates<T>(
@@ -75,6 +91,15 @@ export function dropNearDuplicates<T>(
   long.sort((a, b) => wordsOf(items[b]!) - wordsOf(items[a]!));
 
   const shing = new Map<number, Set<string>>();
+  const marked = new Map<number, boolean>();
+  const isMarked = (i: number): boolean => {
+    let m = marked.get(i);
+    if (m === undefined) {
+      m = textOf(items[i]!).includes(AI_MARKER);
+      marked.set(i, m);
+    }
+    return m;
+  };
   const drop = new Set<number>();
   let removedWords = 0;
 
@@ -99,6 +124,14 @@ export function dropNearDuplicates<T>(
         shing.set(j, sj);
       }
       if (jaccard(si, sj) > DEDUP_THRESHOLD) {
+        if (isMarked(i) && !isMarked(j)) {
+          // The fuller copy is marked and this one is clean: keep the clean
+          // one (see the note above). i is gone, so nothing else compares
+          // against it; j still gets its own turn as the group's survivor.
+          drop.add(i);
+          removedWords += wi;
+          break;
+        }
         drop.add(j);
         removedWords += wj;
       }
@@ -117,11 +150,54 @@ export function dropNearDuplicates<T>(
  *
  * Every stage holds its output as encoded lines rather than records, so this
  * saves each one re-deriving the same two accessors.
+ *
+ * A copy is deduplicated only against copies FILED IN THE SAME YEAR. The
+ * longest copy of a composition filed again in a later year used to erase the
+ * earlier year's original outright, and the consumers that split a voice by
+ * era — the `hyphos reference` stage above all — can never recover it: a
+ * text first written in 2020 and re-sent longer in 2024 left that stage with
+ * nothing at all to keep from it. A composition may therefore speak once per
+ * year it was filed in; within a year, still only the fullest (clean) copy
+ * survives. The filing year is the UTC calendar year, read through the same
+ * resolver as the reference stage's era cutoff: a resend whose UTC day falls
+ * in a later year than its timestamp's leading field suggests must not
+ * collapse against — and so displace — the earlier year's original, or the
+ * reference stage is left holding only the copy its own cutoff rejects. A
+ * line whose year cannot be read forms its own partition, so undated
+ * duplicates still collapse against each other.
+ *
+ * Survivors are collected by original position and the input filtered by
+ * them, never concatenated per year: the per-year push used to overflow on
+ * six-figure inputs (a spread argument is one argument), and it reordered
+ * records whose filing years interleave.
  */
 export function dropNearDuplicateLines(lines: string[]): DedupeResult<string> {
-  return dropNearDuplicates(
-    lines,
-    (l) => String((JSON.parse(l) as { text?: unknown }).text ?? ""),
-    (l) => Number((JSON.parse(l) as { words?: unknown }).words ?? 0),
-  );
+  const yearOf = (l: string): number | null =>
+    recordYear(String((JSON.parse(l) as { ts?: unknown }).ts ?? ""));
+  const byYear = new Map<number | null, { i: number; line: string }[]>();
+  for (let i = 0; i < lines.length; i++) {
+    const w = { i, line: lines[i]! };
+    const y = yearOf(w.line);
+    const part = byYear.get(y);
+    if (part) part.push(w);
+    else byYear.set(y, [w]);
+  }
+  const keptIdx = new Set<number>();
+  let removed = 0;
+  let removedWords = 0;
+  for (const part of byYear.values()) {
+    const r = dropNearDuplicates(
+      part,
+      (w) => String((JSON.parse(w.line) as { text?: unknown }).text ?? ""),
+      (w) => Number((JSON.parse(w.line) as { words?: unknown }).words ?? 0),
+    );
+    for (const w of r.kept) keptIdx.add(w.i);
+    removed += r.removed;
+    removedWords += r.removedWords;
+  }
+  return {
+    kept: lines.filter((_, i) => keptIdx.has(i)),
+    removed,
+    removedWords,
+  };
 }
