@@ -17,7 +17,7 @@
  *   original is the one deleted. Jaccard only fires when two texts are
  *   substantially the same text.
  */
-import { recordYear } from "./text.js";
+import { recordDay } from "./text.js";
 
 /** Below this many words, a repeat is a habit, not a filing artifact. */
 export const DEDUP_MIN_WORDS = 25;
@@ -158,13 +158,18 @@ export function dropNearDuplicates<T>(
  * text first written in 2020 and re-sent longer in 2024 left that stage with
  * nothing at all to keep from it. A composition may therefore speak once per
  * year it was filed in; within a year, still only the fullest (clean) copy
- * survives. The filing year is the UTC calendar year, read through the same
- * resolver as the reference stage's era cutoff: a resend whose UTC day falls
- * in a later year than its timestamp's leading field suggests must not
- * collapse against — and so displace — the earlier year's original, or the
- * reference stage is left holding only the copy its own cutoff rejects. A
- * line whose year cannot be read forms its own partition, so undated
- * duplicates still collapse against each other.
+ * survives. The filing year is the UTC calendar year of the record's DAY,
+ * read through the same resolver as the reference stage's era cutoff: a
+ * resend whose UTC day falls in a later year than its timestamp's leading
+ * field suggests must not collapse against — and so displace — the earlier
+ * year's original, or the reference stage is left holding only the copy its
+ * own cutoff rejects. A timestamp that names no day — undated, or a bare
+ * four-digit year, which the day resolver rejects even though a year can be
+ * read from it — files with the undated in its own partition: a longer
+ * bare-year resend used to group with that year's dated records and remove
+ * the dated original before the reference stage rejected the resend as
+ * undated, leaving nothing it could keep. Undated duplicates still collapse
+ * against each other.
  *
  * Survivors are collected by original position and the input filtered by
  * them, never concatenated per year: the per-year push used to overflow on
@@ -172,8 +177,10 @@ export function dropNearDuplicates<T>(
  * records whose filing years interleave.
  */
 export function dropNearDuplicateLines(lines: string[]): DedupeResult<string> {
-  const yearOf = (l: string): number | null =>
-    recordYear(String((JSON.parse(l) as { ts?: unknown }).ts ?? ""));
+  const yearOf = (l: string): number | null => {
+    const d = recordDay(String((JSON.parse(l) as { ts?: unknown }).ts ?? ""));
+    return d === null ? null : Number(d.slice(0, 4));
+  };
   const byYear = new Map<number | null, { i: number; line: string }[]>();
   for (let i = 0; i < lines.length; i++) {
     const w = { i, line: lines[i]! };

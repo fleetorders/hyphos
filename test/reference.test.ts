@@ -292,7 +292,7 @@ describe("the reference corpus rebuild", () => {
     expect(chat.map((o) => o.text)).toEqual(["reviewed row", "facebook row"]);
     expect(
       provenance(dir).registers[1].sources.map((s: { file: string }) => s.file),
-    ).toEqual(["teams-review/voice.jsonl", "chat-other.jsonl"]);
+    ).toEqual([path.join("teams-review", "voice.jsonl"), "chat-other.jsonl"]);
   });
 
   it("never reads the raw teams export when the reviewed set is absent", () => {
@@ -372,33 +372,38 @@ describe("the reference corpus rebuild", () => {
     }
   });
 
-  it("writes owner-only output: a 0700 directory and 0600 files", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
-    writeJsonl(dir, "email-sent.jsonl", [
-      rec({ ts: "2019-01-01", text: "private writing" }),
-    ]);
-    expect(run(dir)).toBe(0);
-    expect(fs.statSync(outDir(dir)).mode & 0o777).toBe(0o700);
-    for (const name of [
-      OUT.email,
-      OUT.chat,
-      OUT.essay,
-      "provenance.json",
-      "PROVENANCE.md",
-    ]) {
-      expect(fs.statSync(path.join(outDir(dir), name)).mode & 0o777).toBe(
+  // Unix owner-only modes have no Windows equivalent (chmod maps to the
+  // read-only bit at best), so the mode assertions run on Unix alone.
+  it.skipIf(process.platform === "win32")(
+    "writes owner-only output: a 0700 directory and 0600 files",
+    () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+      writeJsonl(dir, "email-sent.jsonl", [
+        rec({ ts: "2019-01-01", text: "private writing" }),
+      ]);
+      expect(run(dir)).toBe(0);
+      expect(fs.statSync(outDir(dir)).mode & 0o777).toBe(0o700);
+      for (const name of [
+        OUT.email,
+        OUT.chat,
+        OUT.essay,
+        "provenance.json",
+        "PROVENANCE.md",
+      ]) {
+        expect(fs.statSync(path.join(outDir(dir), name)).mode & 0o777).toBe(
+          0o600,
+        );
+      }
+      // A pre-existing loose build is tightened by the rebuild.
+      fs.chmodSync(outDir(dir), 0o755);
+      fs.chmodSync(path.join(outDir(dir), OUT.email), 0o644);
+      expect(run(dir)).toBe(0);
+      expect(fs.statSync(outDir(dir)).mode & 0o777).toBe(0o700);
+      expect(fs.statSync(path.join(outDir(dir), OUT.email)).mode & 0o777).toBe(
         0o600,
       );
-    }
-    // A pre-existing loose build is tightened by the rebuild.
-    fs.chmodSync(outDir(dir), 0o755);
-    fs.chmodSync(path.join(outDir(dir), OUT.email), 0o644);
-    expect(run(dir)).toBe(0);
-    expect(fs.statSync(outDir(dir)).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(path.join(outDir(dir), OUT.email)).mode & 0o777).toBe(
-      0o600,
-    );
-  });
+    },
+  );
 
   it("leaves no staging or previous-build siblings behind", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
@@ -490,16 +495,140 @@ describe("the reference corpus rebuild", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
+  it("never replaces an existing build with sources that hold no valid record", () => {
+    // A file of blank lines still has bytes and a truncated export still
+    // has lines, so both passed the discovery guard — and the rebuild
+    // published empty registers over a real build, reporting success.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "the one record" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const before = fs.readFileSync(
+      path.join(outDir(dir), "provenance.json"),
+      "utf8",
+    );
+
+    fs.writeFileSync(path.join(dir, "email-sent.jsonl"), "\n\n");
+    let out = runCapturing(dir);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("no valid records");
+
+    fs.writeFileSync(
+      path.join(dir, "email-sent.jsonl"),
+      '{"ts": "2019-01-01", "text": "trunc',
+    );
+    out = runCapturing(dir);
+    expect(out.code).toBe(1);
+    expect(out.stderr).toContain("no valid records");
+
+    expect(
+      fs.readFileSync(path.join(outDir(dir), "provenance.json"), "utf8"),
+    ).toBe(before);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "the one record",
+    ]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("restores the published build when the aside's marker cannot be written", () => {
+    // The marker write on the moved-aside build sat outside the guarded
+    // swap: with a read-only, unmarked previous build it failed after the
+    // move-aside, and the only copy of the build stayed stranded under a
+    // name whose marker (absent) recovery refuses to look at. The rollback
+    // now puts the build back first.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "first build" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    const before = fs.readFileSync(
+      path.join(outDir(dir), "provenance.json"),
+      "utf8",
+    );
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-02-01", text: "second build" }),
+    ]);
+    // A previous build with no marker (as a pre-marker-era build carries
+    // none): planting one needs to create the file, which a read-only
+    // directory refuses.
+    fs.rmSync(path.join(outDir(dir), ".hyphos-reference-run"));
+    fs.chmodSync(outDir(dir), 0o555);
+    try {
+      const { code, stderr } = runCapturing(dir);
+      expect(code).toBe(1);
+      expect(stderr).toContain("rebuild failed");
+      expect(
+        fs.readFileSync(path.join(outDir(dir), "provenance.json"), "utf8"),
+      ).toBe(before);
+      expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+        "first build",
+      ]);
+      // Nothing stranded: no staging or aside sibling survives the failure.
+      expect(
+        fs.readdirSync(dir).filter((f) => f.startsWith("reference-pre-agent.")),
+      ).toEqual([]);
+    } finally {
+      fs.chmodSync(outDir(dir), 0o700);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("holds Teams-sourced rows to the reviewed set in every register's file", () => {
+    // The authorship check ran only over chat-classified files, so a
+    // chat:teams row riding in an email export passed unfiltered, against
+    // the provenance's authorship claim.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({
+        ts: "2021-01-01",
+        source: "chat:teams",
+        text: "teams row in mail clothing",
+      }),
+      rec({ ts: "2021-01-02", source: "email:work", text: "ordinary mail" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
+      "ordinary mail",
+    ]);
+    expect(provenance(dir).registers[0].excluded.unreviewedTeams).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("excludes a row whose source is not a string instead of crashing fingerprinting", () => {
+    // A numeric source passed every check here and the fingerprint stage
+    // threw calling .split() on it; the reference build must not publish a
+    // record that crashes the stage built on top of it.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
+    writeJsonl(dir, "email-sent.jsonl", [
+      rec({ ts: "2019-01-01", text: "good row" }),
+      rec({ ts: "2019-01-02", source: 7, text: "numeric source row" }),
+    ]);
+    expect(run(dir)).toBe(0);
+    expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual(["good row"]);
+    expect(provenance(dir).registers[0].excluded.malformed).toBe(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   it("recovers a build stranded mid-swap before deciding anything else", () => {
     // A crash between moving the published build aside and renaming the
     // staging directory in strands the only copy under .prev-<id>; the next
     // run recovers it first, so the empty-discovery guard protects it too.
+    // The aside name must agree with the run marker inside it — that
+    // agreement, not the marker alone, is what recovery accepts as this
+    // stage's own directory.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
     writeJsonl(dir, "email-sent.jsonl", [
       rec({ ts: "2019-01-01", text: "stranded record" }),
     ]);
     expect(run(dir)).toBe(0);
-    fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev-x1"));
+    const id = fs
+      .readFileSync(path.join(outDir(dir), ".hyphos-reference-run"), "utf8")
+      .trim();
+    fs.renameSync(
+      outDir(dir),
+      path.join(dir, `reference-pre-agent.prev-${id}`),
+    );
     fs.rmSync(path.join(dir, "email-sent.jsonl"));
     const { code, stderr } = runCapturing(dir);
     expect(code).toBe(1);
@@ -513,8 +642,10 @@ describe("the reference corpus rebuild", () => {
   it("sweeps only its own stale directories, never a user's backup", () => {
     // The crash-leftover sweep once matched by filename prefix alone, so a
     // manual backup sharing the naming scheme was deleted for being old.
-    // Directories without the stage's run marker are never touched;
-    // marked ones older than an hour still are.
+    // Directories without the stage's run marker are never touched; a
+    // COPIED build inherits the marker, so the sweep also demands that the
+    // marker's content name the directory's own unique id. Marked,
+    // name-agreeing directories older than an hour still are swept.
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
     writeJsonl(dir, "email-sent.jsonl", [
       rec({ ts: "2019-01-01", text: "once" }),
@@ -527,6 +658,13 @@ describe("the reference corpus rebuild", () => {
     fs.writeFileSync(path.join(backup, "precious.jsonl"), "a manual backup\n");
     fs.utimesSync(backup, old, old);
 
+    // A copied build: the copy inherits the run marker, whose content names
+    // the ORIGINAL run's id — it disagrees with the copy's own name, which
+    // is exactly the evidence that it is not this stage's directory.
+    const copy = path.join(dir, "reference-pre-agent.prev-backup");
+    fs.cpSync(outDir(dir), copy, { recursive: true });
+    fs.utimesSync(copy, old, old);
+
     const stale = path.join(dir, "reference-pre-agent.staging-deadrun");
     fs.mkdirSync(stale);
     fs.writeFileSync(path.join(stale, ".hyphos-reference-run"), "deadrun\n");
@@ -534,6 +672,7 @@ describe("the reference corpus rebuild", () => {
 
     expect(run(dir)).toBe(0);
     expect(fs.readdirSync(backup)).toEqual(["precious.jsonl"]);
+    expect(fs.existsSync(copy)).toBe(true);
     expect(fs.existsSync(stale)).toBe(false);
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -550,8 +689,15 @@ describe("the reference corpus rebuild", () => {
     const backup = path.join(dir, "reference-pre-agent.prev-manual-backup");
     fs.mkdirSync(backup);
     fs.writeFileSync(path.join(backup, "precious.jsonl"), "a manual backup\n");
-    // No output directory at all: the stage's build was stranded mid-swap.
-    fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev-x9"));
+    // No output directory at all: the stage's build was stranded mid-swap
+    // (the aside name agrees with the marker inside it).
+    const id = fs
+      .readFileSync(path.join(outDir(dir), ".hyphos-reference-run"), "utf8")
+      .trim();
+    fs.renameSync(
+      outDir(dir),
+      path.join(dir, `reference-pre-agent.prev-${id}`),
+    );
     expect(run(dir)).toBe(0);
     expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual([
       "the stage's own build",
@@ -662,7 +808,7 @@ describe("the reference corpus rebuild", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it("recovers a build orphaned by the old swap and clears its fixed-name leftovers", () => {
+  it("recovers a marked build orphaned by the old swap; foreign fixed-name siblings stay", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-reference-"));
     writeJsonl(dir, "email-sent.jsonl", [
       rec({ ts: "2019-01-01", text: "once" }),
@@ -670,15 +816,18 @@ describe("the reference corpus rebuild", () => {
     expect(run(dir)).toBe(0);
 
     // Reproduce the old scheme's failure shape: the published directory
-    // stranded in .prev, no output in place. The next rebuild must recover
-    // it (never delete it) and leave no fixed-name siblings behind.
+    // (which carries the run marker) stranded in the fixed-name .prev, no
+    // output in place. The next rebuild recovers it. A fixed-name .staging
+    // with no marker is indistinguishable from a manual backup — an old
+    // rebuild deleted exactly that — so it is left exactly where it is.
     fs.renameSync(outDir(dir), path.join(dir, "reference-pre-agent.prev"));
-    fs.mkdirSync(path.join(dir, "reference-pre-agent.staging"));
+    const foreign = path.join(dir, "reference-pre-agent.staging");
+    fs.mkdirSync(foreign);
+    fs.writeFileSync(path.join(foreign, "precious.jsonl"), "not hyphos's\n");
     expect(run(dir)).toBe(0);
-    expect(
-      fs.readdirSync(dir).filter((f) => f.startsWith("reference-")),
-    ).toEqual(["reference-pre-agent"]);
     expect(readLines(dir, OUT.email).map((o) => o.text)).toEqual(["once"]);
+    expect(fs.existsSync(foreign)).toBe(true);
+    expect(fs.readdirSync(foreign)).toEqual(["precious.jsonl"]);
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

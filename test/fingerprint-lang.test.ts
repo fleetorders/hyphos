@@ -223,6 +223,156 @@ describe("the fingerprint language split", () => {
     expect(fs.existsSync(path.join(dir, "notes.md"))).toBe(true);
   });
 
+  it("keeps a short non-English paragraph out of the English vocabulary", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    // A five-word Greek aside appended to English prose used to merge into
+    // the majority chunk (the old 15-word floor) and surface among the
+    // English sentence openers — vocabulary riding along, against the
+    // language rule.
+    const english =
+      "the release went out this morning and the checks are green so far " +
+      "today across every environment we watch closely and nothing needs " +
+      "a follow-up before the weekend";
+    const profiles = setup({
+      "tagged.jsonl": [
+        JSON.stringify({
+          ts: "2019-01-01",
+          register: "editorial",
+          words: 35,
+          text: english + "\n\n" + "πρέπει να δούμε το θέμα ξανά",
+        }),
+      ],
+    });
+    expect(runFingerprint()).toBe(0);
+
+    const fp = JSON.parse(
+      fs.readFileSync(
+        path.join(profiles, "editorial", "fingerprint.json"),
+        "utf8",
+      ),
+    );
+    const openers = (fp.top_sentence_openers as [string, number][])
+      .map(([w]) => w)
+      .join(" ");
+    expect(openers).toContain("the");
+    expect(openers).not.toContain("πρέπει");
+  });
+
+  it("withdraws the stale vocabulary profile when a register falls below the rhythm floor", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    // The 500-word skip used to jump past the withdrawal as well: a
+    // register whose material turned entirely non-English with too little
+    // of it kept offering its previous vocabulary profile for scoring.
+    const profiles = setup({
+      "tagged.jsonl": [
+        JSON.stringify({
+          ts: "2019-01-01",
+          register: "editorial",
+          words: 12,
+          text: "the release went out this morning and the checks are green",
+        }),
+      ],
+    });
+    const dir = path.join(profiles, "editorial");
+    expect(runFingerprint()).toBe(0);
+    expect(fs.existsSync(path.join(dir, "fingerprint.json"))).toBe(true);
+
+    const corpus = process.env.HYPHOS_CORPUS!;
+    fs.writeFileSync(
+      path.join(corpus, "tagged.jsonl"),
+      JSON.stringify({
+        ts: "2019-01-02",
+        register: "editorial",
+        lang: "el",
+        words: 30,
+        text: GREEK_SENTENCE,
+      }) + "\n",
+    );
+    expect(runFingerprint()).toBe(0);
+    expect(fs.existsSync(path.join(dir, "fingerprint.json"))).toBe(false);
+    // Below the floor, no rhythm profile is written either — the register
+    // offers nothing it cannot back.
+    expect(fs.existsSync(path.join(dir, "rhythm.json"))).toBe(false);
+  });
+
+  it("withdraws profiles of registers and period sub-buckets the corpus dropped", () => {
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    // The withdrawal sat inside the write loops, which only visit registers
+    // this run produces: a register whose source file left the corpus, and
+    // a -recent sub-bucket whose era left with it, kept their fingerprints
+    // available for scoring.
+    const profiles = setup({
+      "chat-a.jsonl": [
+        JSON.stringify({
+          ts: "2021-06-01",
+          source: "chat:x",
+          lang: "en",
+          words: 13,
+          text: "an early record with enough words to count",
+        }),
+        JSON.stringify({
+          ts: "2025-06-01",
+          source: "chat:x",
+          lang: "en",
+          words: 13,
+          text: "a recent record with enough words to count",
+        }),
+      ],
+      "chat-b.jsonl": [
+        JSON.stringify({
+          ts: "2021-07-01",
+          source: "chat:y",
+          lang: "en",
+          words: 13,
+          text: "a record of a register about to disappear",
+        }),
+      ],
+    });
+    expect(runFingerprint()).toBe(0);
+    for (const b of ["chat-x", "chat-x-recent", "chat-y"]) {
+      expect(fs.existsSync(path.join(profiles, b, "fingerprint.json"))).toBe(
+        true,
+      );
+    }
+
+    // chat-b leaves the corpus; chat-x keeps pre-2023 and 2023-era records
+    // only, so its -recent sub-bucket loses the material that backed it.
+    const corpus = process.env.HYPHOS_CORPUS!;
+    fs.rmSync(path.join(corpus, "chat-b.jsonl"));
+    fs.writeFileSync(
+      path.join(corpus, "chat-a.jsonl"),
+      [
+        JSON.stringify({
+          ts: "2021-06-01",
+          source: "chat:x",
+          lang: "en",
+          words: 13,
+          text: "an early record with enough words to count",
+        }),
+        JSON.stringify({
+          ts: "2023-06-01",
+          source: "chat:x",
+          lang: "en",
+          words: 13,
+          text: "a gap-year record with enough words to count",
+        }),
+      ]
+        .map((l) => l + "\n")
+        .join(""),
+    );
+    expect(runFingerprint()).toBe(0);
+    expect(fs.existsSync(path.join(profiles, "chat-y"))).toBe(true);
+    expect(
+      fs.existsSync(path.join(profiles, "chat-y", "fingerprint.json")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(profiles, "chat-x-recent", "fingerprint.json")),
+    ).toBe(false);
+    expect(
+      fs.existsSync(path.join(profiles, "chat-x", "fingerprint.json")),
+    ).toBe(true);
+  });
+
   it("keeps both profiles when a register has English and non-English material", () => {
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     const profiles = setup({

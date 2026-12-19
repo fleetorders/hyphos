@@ -131,8 +131,9 @@ function isoDay(ms: number): string {
  * The calendar is validated field by field — February 31st would roll over
  * to March inside Date, so it resolves to null, never to a mis-dated day.
  * A numeric zone offset is applied; a date carrying none (or an unrecognized
- * zone word) reads as UTC, so the same header resolves to the same day on
- * every host.
+ * zone word, or an invalid offset like +0060) reads as UTC, so the same
+ * header resolves to the same day on every host. A comment may follow the
+ * zone per RFC 5322 ("+0300 (Athens)") and does not defeat the offset.
  */
 export function parseRfc5322Date(s: string): number | null {
   const m =
@@ -152,12 +153,20 @@ export function parseRfc5322Date(s: string): number | null {
   let offsetMin = 0;
   const zone = m[7] === undefined ? "" : m[7]!.trim();
   if (zone !== "") {
-    const z = /^([+-])(\d{2}):?(\d{2})$/.exec(zone);
-    if (z) {
+    // The zone is the first token of the trailing part: RFC 5322 lets a
+    // comment follow it ("+0300 (Athens)"), and matching the whole tail made
+    // such a header fall back to UTC — off by the real offset, which is
+    // enough to move a record across a day boundary.
+    const tok = zone.split(/\s+/)[0]!;
+    const z = /^([+-])(\d{2}):?(\d{2})$/.exec(tok);
+    if (z && Number(z[2]) <= 23 && Number(z[3]) <= 59) {
       offsetMin = Number(z[2]) * 60 + Number(z[3]);
       if (z[1] === "-") offsetMin = -offsetMin;
     } else {
-      offsetMin = ZONE_WORDS[zone.toUpperCase()] ?? 0;
+      // An invalid numeric offset (+0060, hours beyond 23) is an unknowable
+      // zone, not a real one to apply as garbage minutes: it reads as UTC
+      // like any other unrecognized zone — deterministic on every host.
+      offsetMin = ZONE_WORDS[tok.toUpperCase()] ?? 0;
     }
   }
   return Date.UTC(y, mo - 1, d, hh, mi, ss) - offsetMin * 60_000;

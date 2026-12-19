@@ -380,24 +380,27 @@ export function runFingerprint(): number {
     return 1;
   }
 
+  // The register directories whose profile files THIS run still backs.
+  // Stale-profile withdrawal is decided from these sets after both write
+  // loops, not inside them: the loops only visit registers this run
+  // produces, so an in-loop removal missed every register that left the
+  // corpus, an obsolete -pre2023/-recent sub-bucket, and a register that
+  // turned entirely non-English below the rhythm floor (the loop's own
+  // 500-word skip jumped past the withdrawal) — scoring kept reading
+  // profiles the corpus no longer supported.
+  const wroteTypos = new Set<string>();
+  const liveRhythm = new Set<string>();
+
   for (const [name, texts] of buckets) {
     const d = path.join(profiles, name);
     fs.mkdirSync(d, { recursive: true });
-    // A register that now yields a full profile and no rhythm-only one must
-    // stop offering the rhythm profile an earlier build wrote: scoring would
-    // read a profile the corpus no longer supports. (When this run produces
-    // both kinds — English and non-English material of one register — the
-    // rhythm profile below is live and stays.) The removal touches only the
-    // profile files this stage itself writes; anything else in the register
-    // directory stays as it is.
-    if (!rhythmBuckets.has(name))
-      fs.rmSync(path.join(d, "rhythm.json"), { force: true });
     const fp = fingerprint(texts);
     const { count: nTypos, catalog } = typoCatalog(texts);
     fp.typo_per_1k = pyRound((nTypos * 1000) / Math.max(fp.words, 1), 2);
     fs.writeFileSync(path.join(d, "fingerprint.json"), dumpJson(fp));
     if (Object.keys(catalog).length > 0) {
       fs.writeFileSync(path.join(d, "typos.json"), dumpJson(catalog));
+      wroteTypos.add(name);
     }
     process.stdout.write(
       `${name}: ${fp.messages} msgs, ${fp.words} words, sent p50 ${fp.sentence_len.p50}, ` +
@@ -411,24 +414,41 @@ export function runFingerprint(): number {
       0,
     );
     if (totalWords < 500) continue;
+    liveRhythm.add(name);
     const d = path.join(profiles, name);
     fs.mkdirSync(d, { recursive: true });
-    // A register reclassified as rhythm-only must not keep offering its
-    // previous vocabulary profile: the stale fingerprint would keep the
-    // register scoreable against a profile the corpus no longer supports.
-    // When this run also produces the register's full profile (English
-    // material beside the non-English), that profile is live and stays.
-    // The removal touches only the profile files this stage itself writes.
-    if (!buckets.has(name)) {
-      fs.rmSync(path.join(d, "fingerprint.json"), { force: true });
-      fs.rmSync(path.join(d, "typos.json"), { force: true });
-    }
     const r = rhythmOnly(fingerprint(texts));
     fs.writeFileSync(path.join(d, "rhythm.json"), dumpJson(r));
     const sl = r["sentence_len"] as { p50: number };
     process.stdout.write(
       `${name} [rhythm-only]: ${r["messages"]} msgs, ${r["words"]} non-en words, sent p50 ${sl.p50}\n`,
     );
+  }
+
+  // Withdraw every profile file this stage owns that this run does not back.
+  // Only the three file names this stage writes are ever removed, from
+  // register directories one level down: a rule overlay or anything else a
+  // user keeps in a register directory is not this stage's to touch.
+  if (fs.existsSync(profiles)) {
+    for (const name of fs.readdirSync(profiles)) {
+      const d = path.join(profiles, name);
+      const st = fs.statSync(d, { throwIfNoEntry: false });
+      if (st === undefined || !st.isDirectory()) continue;
+      const keep: Record<string, boolean> = {
+        "fingerprint.json": buckets.has(name),
+        "typos.json": wroteTypos.has(name),
+        "rhythm.json": liveRhythm.has(name),
+      };
+      for (const [file, live] of Object.entries(keep)) {
+        const p = path.join(d, file);
+        if (!live && fs.existsSync(p)) {
+          fs.rmSync(p, { force: true });
+          process.stdout.write(
+            `${name}: removed stale ${file} — this run's corpus no longer backs it\n`,
+          );
+        }
+      }
+    }
   }
   return 0;
 }

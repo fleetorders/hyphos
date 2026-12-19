@@ -10,7 +10,6 @@
  *
  * Tags: "en", "el" (Greek script), "gr-latn" (greeklish), "other".
  */
-import { whitespaceSplit } from "./text.js";
 
 export type Lang = "en" | "el" | "gr-latn" | "other";
 
@@ -99,45 +98,27 @@ export function detectLang(text: string): Lang {
 
 /**
  * Split a message into per-language chunks. Classification is per paragraph;
- * adjacent same-language paragraphs merge; a minority side under 15 words does
- * NOT split the message. Returns [lang, chunkText] pairs.
+ * adjacent same-language paragraphs merge. A minority side is split out as
+ * its own tagged chunk however short it is: merging a short non-English
+ * paragraph into the majority text let its vocabulary ride along into the
+ * majority language's profile (a five-word Greek aside surfaced in the
+ * English sentence openers), against the rule that non-English material
+ * contributes rhythm and register signal only, never vocabulary. Returns
+ * [lang, chunkText] pairs.
  */
 export function splitByLang(text: string): [Lang, string][] {
   const paras = text.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
   if (paras.length === 0) return [[detectLang(text), text]];
 
-  const tagged: [Lang, string][] = paras.map((p) => [detectLang(p), p]);
-
-  // Insertion-ordered word totals per language (insertion order decides
-  // the max-key tie-break below).
-  const wordsByLang = new Map<Lang, number>();
-  for (const [lang, p] of tagged) {
-    wordsByLang.set(
-      lang,
-      (wordsByLang.get(lang) ?? 0) + whitespaceSplit(p).length,
-    );
-  }
-
-  // First-inserted key wins a tie.
-  let majority: Lang = tagged[0]![0];
-  let best = -1;
-  for (const [lang, n] of wordsByLang) {
-    if (n > best) {
-      best = n;
-      majority = lang;
-    }
-  }
-
-  const values = [...wordsByLang.values()].sort((a, b) => a - b);
-  if (wordsByLang.size === 1 || values[values.length - 2]! < 15) {
-    return [[majority, text]];
-  }
-
   const chunks: [Lang, string][] = [];
-  for (const [lang, p] of tagged) {
+  for (const p of paras) {
+    const lang = detectLang(p);
     const last = chunks[chunks.length - 1];
     if (last && last[0] === lang) last[1] = last[1] + "\n\n" + p;
     else chunks.push([lang, p]);
   }
+  // One language across every paragraph: the whole text, unchanged — the
+  // paragraph rejoin above would otherwise normalize its inner whitespace.
+  if (chunks.length === 1) return [[chunks[0]![0], text]];
   return chunks;
 }

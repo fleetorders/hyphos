@@ -18,14 +18,12 @@ import { claudeScratchDir } from "../src/commands/rewrite.js";
 describe("claudeScratchDir", () => {
   /**
    * The scratch child under a validated override: derived from the override's
-   * RESOLVED path, because validation follows symlinks — the directory that
-   * passed the checks is the one realpath names, and that is the one cleanup
-   * and the backend's working directory must operate on.
+   * RESOLVED path, on every platform — the directory that passed the checks
+   * is the one realpath names, and that is the one cleanup and the backend's
+   * working directory must operate on.
    */
   const resolved = (base: string): string =>
-    process.platform === "win32"
-      ? path.join(base, "hyphos-rewrite")
-      : path.join(fs.realpathSync(base), "hyphos-rewrite");
+    path.join(fs.realpathSync(base), "hyphos-rewrite");
 
   it("returns the same path on every call", () => {
     expect(claudeScratchDir()).toBe(claudeScratchDir());
@@ -95,6 +93,39 @@ describe("claudeScratchDir", () => {
       delete process.env.HYPHOS_SCRATCH;
       fs.rmSync(base, { recursive: true, force: true });
       fs.rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it("validates and uses one resolved directory when the override ends in symlink/..", () => {
+    // statSync(override) resolves the symlink before the parent hop, while
+    // realpathSync(override) pops the component lexically — so the old
+    // validate-then-resolve order checked the target's parent while the
+    // scratch child, the directory emptied before every backend run, lived
+    // in the link's parent. The override is resolved once, and that one
+    // directory is both checked and used.
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hyphos-scratch-b-"));
+    const badParent = fs.mkdtempSync(
+      path.join(os.tmpdir(), "hyphos-scratch-p-"),
+    );
+    const target = path.join(badParent, "t");
+    fs.mkdirSync(target);
+    const link = path.join(base, "override-link");
+    fs.symlinkSync(target, link);
+    try {
+      // The target's parent is group- and world-writable: it is the
+      // directory statSync(override) would have validated, and the one the
+      // checks must refuse.
+      if (process.platform !== "win32") fs.chmodSync(badParent, 0o777);
+      process.env.HYPHOS_SCRATCH = path.join(link, "..");
+      const dir = claudeScratchDir();
+      expect(dir).toBe(resolved(base));
+      expect(fs.existsSync(path.join(base, "hyphos-rewrite"))).toBe(true);
+      expect(fs.existsSync(path.join(badParent, "hyphos-rewrite"))).toBe(false);
+    } finally {
+      delete process.env.HYPHOS_SCRATCH;
+      if (process.platform !== "win32") fs.chmodSync(badParent, 0o700);
+      fs.rmSync(base, { recursive: true, force: true });
+      fs.rmSync(badParent, { recursive: true, force: true });
     }
   });
 

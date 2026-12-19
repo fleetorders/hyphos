@@ -41,8 +41,8 @@
  *    different exports speaks once too.
  * 5. authorship — enforced upstream, asserted here: mail keeps only the
  *    dominant sender; the Teams voice set is owner-only, with third-party
- *    rows held back by its review pass. Teams-sourced chat rows are
- *    admissible only from the reviewed set, whatever file they arrive in;
+ *    rows held back by its review pass. Teams-sourced rows are admissible
+ *    only from the reviewed set, whatever register's file they arrive in;
  *    anywhere else they are excluded and counted as unreviewed-teams. The
  *    provenance records which chat authorship check actually applied — it
  *    never claims a reviewed set a build was made without.
@@ -67,10 +67,14 @@
  * every register has succeeded, so a failed rebuild never leaves register
  * files and provenance describing different runs — and two overlapping
  * rebuilds can never publish one run's manifest beside another run's files.
- * An empty discovery never replaces an existing build, and a zero-byte
- * source file is no discovery at all. Every directory the stage creates
- * carries a run-marker file, which is the only evidence cleanup and crash
- * recovery accept that a sibling directory is this stage's own. The
+ * An empty discovery never replaces an existing build, a zero-byte source
+ * file is no discovery at all, and a discovery in which not one line parses
+ * as a valid record (a truncated export, a file of blank lines) is treated
+ * the same way. Every directory the stage creates carries a run-marker file
+ * whose content names the directory's own unique id; name and marker in
+ * agreement are the only evidence cleanup and crash recovery accept that a
+ * sibling directory is this stage's own — a marker alone is not, because a
+ * copied build inherits it. The
  * directory and files are owner-only on Unix (0700 / 0600), because they
  * carry the user's private writing; Windows does not apply Unix modes, and
  * the provenance says so rather than claiming a guarantee the platform does
@@ -90,17 +94,26 @@ const OUT_DIR = "reference-pre-agent";
 /**
  * Evidence that this stage created a sibling directory (staging, or a build
  * moved aside mid-swap). Cleanup and crash recovery only ever touch
- * directories carrying it: a user's manual backup that happens to share the
- * naming scheme is not this stage's to delete or capture.
+ * directories carrying it — and only when its content names the directory's
+ * own unique id: a user's manual backup that happens to share the naming
+ * scheme is not this stage's to delete or capture, and a COPIED build
+ * inherits the marker, so the marker alone is not proof.
  */
 const RUN_MARKER = ".hyphos-reference-run";
 /**
- * Fixed sibling names an earlier version staged under. Recovered or cleared
- * by every rebuild now: a failed swap back then could leave the only
- * surviving build stranded in `.prev`, which the next attempt deleted
- * before writing its replacement.
+ * A staging or aside sibling this stage names uniquely: the id after the
+ * `.staging-` / `.prev-` separator must equal the run marker's content for
+ * recovery to adopt or the sweep to delete it. The fixed legacy names carry
+ * no id and are never touched.
  */
-const LEGACY_STAGING = `${OUT_DIR}.staging`;
+const SIBLING_RE = new RegExp(`^${OUT_DIR}\\.(staging|prev)-(.+)$`);
+/**
+ * Fixed sibling names an earlier version staged under. A marked `.prev` is
+ * recovered by a rebuild when no build exists; neither fixed name is ever
+ * deleted — an unmarked one is indistinguishable from a manual backup, and
+ * a marked one could be a copy of a build, neither of which is this
+ * stage's to remove. The old `.staging` fixed name is simply never touched.
+ */
 const LEGACY_PREVIOUS = `${OUT_DIR}.prev`;
 /** The output file for each register, named for what the fingerprint stage reads. */
 const OUT_FILES: Record<string, string> = {
@@ -155,6 +168,27 @@ function emptyExcluded(): Excluded {
 
 function bump(m: Map<string, number>, k: string): void {
   m.set(k, (m.get(k) ?? 0) + 1);
+}
+
+/**
+ * Whether a sibling directory of the output is provably this stage's own:
+ * the name carries a unique id, the directory carries the run marker, and
+ * the marker's content names that same id. A manual copy of a build
+ * (`reference-pre-agent.prev-backup`) inherits the original run's marker, so
+ * its marker disagrees with its name — exactly the evidence that it is
+ * someone else's directory. The fixed legacy names carry no id and are never
+ * provably ours.
+ */
+function ownsSibling(corpus: string, name: string): boolean {
+  const m = SIBLING_RE.exec(name);
+  if (m === null) return false;
+  const marker = path.join(corpus, name, RUN_MARKER);
+  if (!fs.existsSync(marker)) return false;
+  try {
+    return fs.readFileSync(marker, "utf8").trim() === m[2];
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -219,10 +253,13 @@ function teamsSourced(o: Record<string, unknown>): boolean {
  * rule, written as jsonl lines, plus the tallies the provenance reports.
  * `filter` optionally narrows by record (the essay register reads only the
  * editorial-tagged rows of its sources). `reviewedChatPath`, when given, is
- * the ONLY file Teams-sourced chat rows may come from (the reviewed
- * owner-only set); rows naming any other source pass, and Teams-sourced rows
- * anywhere else are excluded and counted, so the manifest's authorship claim
- * stays true whatever a source file calls itself.
+ * the ONLY file Teams-sourced rows may come from (the reviewed owner-only
+ * set); rows naming any other source pass, and Teams-sourced rows anywhere
+ * else are excluded and counted, so the manifest's authorship claim stays
+ * true whatever a source file calls itself. `seen` counts structurally
+ * valid input records before the exclusion rules apply, so a discovery
+ * whose every line failed to parse is tellable from one whose records were
+ * merely all excluded.
  *
  * The pass is pure — it writes nothing — so a failure anywhere in it (a
  * source that cannot be read, a row that cannot be parsed) aborts the whole
@@ -240,9 +277,11 @@ function selectRegister(
   tally: RegisterTally;
   excluded: Excluded;
   keptPerFile: Map<string, number>;
+  seen: number;
 } {
   const items: Item[] = [];
   const excluded = emptyExcluded();
+  let seen = 0;
 
   for (const f of files) {
     let raw: string;
@@ -282,6 +321,15 @@ function selectRegister(
         excluded.malformed++;
         continue;
       }
+      // Same for a source that is present but not a string: the fingerprint
+      // stage splits `source` as a string, and a numeric source passed every
+      // check here and crashed fingerprinting later. Absent is fine — the
+      // ingests may omit it.
+      if (o["source"] !== undefined && typeof o["source"] !== "string") {
+        excluded.malformed++;
+        continue;
+      }
+      seen++;
       if (
         reviewedChatPath !== undefined &&
         f !== reviewedChatPath &&
@@ -355,7 +403,7 @@ function selectRegister(
     if (d && (tally.min === null || d < tally.min)) tally.min = d;
     if (d && (tally.max === null || d > tally.max)) tally.max = d;
   }
-  return { lines, tally, excluded, keptPerFile };
+  return { lines, tally, excluded, keptPerFile, seen };
 }
 
 /**
@@ -452,23 +500,28 @@ export function runReference(argv: string[]): number {
   }
 
   // Recover a stranded build before anything else, so the empty-discovery
-  // guard below protects it too. The old fixed-name scheme could orphan the
-  // only surviving copy in `.prev`; the unique-name swap can strand one in
+  // guard below protects it too. The unique-name swap can strand one in
   // `.prev-<id>` when a crash lands between moving the published build aside
-  // and renaming the staging directory in. Only marker-carrying directories
-  // are candidates: a user's manual backup that happens to share the naming
-  // scheme is not this stage's to capture.
+  // and renaming the staging directory in; only directories whose name and
+  // run marker agree are candidates (see ownsSibling) — a user's manual
+  // backup or a copied build that happens to share the naming scheme is not
+  // this stage's to capture. The old fixed-name `.prev` is adopted only when
+  // it carries the marker and no build exists; neither fixed legacy name is
+  // ever deleted, because an unmarked one is indistinguishable from a
+  // manual backup and a marked one could be a copy of a build.
   const out = path.join(corpus, OUT_DIR);
   if (!fs.existsSync(out)) {
-    if (fs.existsSync(path.join(corpus, LEGACY_PREVIOUS))) {
-      fs.renameSync(path.join(corpus, LEGACY_PREVIOUS), out);
+    const legacy = path.join(corpus, LEGACY_PREVIOUS);
+    if (fs.existsSync(path.join(legacy, RUN_MARKER))) {
+      fs.renameSync(legacy, out);
     } else {
       let best: { name: string; mtime: number } | null = null;
       for (const f of fs.readdirSync(corpus)) {
         if (!f.startsWith(`${OUT_DIR}.prev-`)) continue;
-        const p = path.join(corpus, f);
-        if (!fs.existsSync(path.join(p, RUN_MARKER))) continue;
-        const st = fs.statSync(p, { throwIfNoEntry: false });
+        if (!ownsSibling(corpus, f)) continue;
+        const st = fs.statSync(path.join(corpus, f), {
+          throwIfNoEntry: false,
+        });
         if (st === undefined) continue;
         if (best === null || st.mtimeMs > best.mtime)
           best = { name: f, mtime: st.mtimeMs };
@@ -476,14 +529,6 @@ export function runReference(argv: string[]): number {
       if (best !== null) fs.renameSync(path.join(corpus, best.name), out);
     }
   }
-  fs.rmSync(path.join(corpus, LEGACY_PREVIOUS), {
-    recursive: true,
-    force: true,
-  });
-  fs.rmSync(path.join(corpus, LEGACY_STAGING), {
-    recursive: true,
-    force: true,
-  });
 
   const { email, chat, essay } = sourcesFor(corpus);
   // An empty discovery is nearly always operator error — the wrong corpus
@@ -513,19 +558,25 @@ export function runReference(argv: string[]): number {
   const editorial = (o: Record<string, unknown>): boolean =>
     o["register"] === "editorial";
 
-  // Teams-sourced chat rows are admissible only from the reviewed owner-only
-  // set; with that set absent, no file is the reviewed one, so such rows are
-  // excluded wherever they appear (counted, never silently dropped).
+  // Teams-sourced rows are admissible only from the reviewed owner-only set,
+  // in EVERY register's files — not chat files alone. With that set absent,
+  // no file is the reviewed one, so such rows are excluded wherever they
+  // appear (counted, never silently dropped).
   const reviewedChatPath = reviewedChatSetPresent ? reviewedVoice : "";
   const registers = [
-    { name: "email", files: email, filter: null, reviewed: undefined },
+    { name: "email", files: email, filter: null, reviewed: reviewedChatPath },
     {
       name: "chat",
       files: chat,
       filter: null,
       reviewed: reviewedChatPath,
     },
-    { name: "essay", files: essay, filter: editorial, reviewed: undefined },
+    {
+      name: "essay",
+      files: essay,
+      filter: editorial,
+      reviewed: reviewedChatPath,
+    },
   ];
 
   // Select every register before touching any output: the pass is pure, so a
@@ -546,6 +597,19 @@ export function runReference(argv: string[]): number {
     process.stderr.write(
       `reference: rebuild aborted — nothing written; the previous build (if any) is untouched — ` +
         `${e instanceof Error ? e.message : String(e)}\n`,
+    );
+    return 1;
+  }
+
+  // Structurally valid input is the bar for replacing a build: a discovery
+  // in which not one line parsed as a valid record (a truncated export, a
+  // file of blank lines that still has bytes) is the same operator error as
+  // no discovery at all — rebuilding from it would publish empty registers
+  // over a real build and report success.
+  if (fs.existsSync(out) && !built.some((b) => b.r.seen > 0)) {
+    process.stderr.write(
+      `reference: no valid records in the discovered sources under ${corpus} — ` +
+        `an existing reference build is never replaced by a discovery with no valid records; nothing written\n`,
     );
     return 1;
   }
@@ -588,7 +652,7 @@ export function runReference(argv: string[]): number {
     exclusionRule: [
       "date-cutoff: records dated in the agent era or later are excluded (the year of the UTC day this provenance's date range reports)",
       "undated: records whose timestamp resolves to no calendar day, or names an impossible one, are excluded — provenance needs a date",
-      "malformed: lines that do not parse as a JSON object, or whose text is not a string, are excluded",
+      "malformed: lines that do not parse as a JSON object, whose text is not a string, or whose source is present but not a string, are excluded",
       "ai-marker: any text carrying an em-dash is excluded (pasted or AI-influenced text)",
       "unreviewed-teams: chat rows whose source names teams are admissible only from the reviewed owner-only set (teams-review/voice.jsonl); anywhere else they are excluded and counted, whatever the file is named",
       "duplicates: near-duplicate compositions are reduced to the fullest clean copy, across files",
@@ -607,14 +671,17 @@ export function runReference(argv: string[]): number {
   // The published build is moved aside under a name unique to this run and
   // restored if the swap fails, so a half-finished rebuild never leaves the
   // corpus without its reference directory. Every directory this stage
-  // creates carries the run marker, which is what later cleanup and crash
-  // recovery go by: a sibling sharing the naming scheme without it is
-  // someone else's directory and is never touched.
+  // creates carries the run marker naming its own unique id, and name and
+  // marker in agreement are what later cleanup and crash recovery go by: a
+  // sibling sharing the naming scheme without that agreement is someone
+  // else's directory and is never touched.
   const staging = fs.mkdtempSync(path.join(corpus, `${OUT_DIR}.staging-`));
-  writePrivate(path.join(staging, RUN_MARKER), `${new Date().toISOString()}\n`);
   const unique = path.basename(staging).slice(`${OUT_DIR}.staging-`.length);
+  // The marker names the directory's own unique id, so a later recovery or
+  // sweep can prove the directory is this stage's (a copied build inherits
+  // the marker, and its content then disagrees with the copy's name).
+  writePrivate(path.join(staging, RUN_MARKER), `${unique}\n`);
   const aside = path.join(corpus, `${OUT_DIR}.prev-${unique}`);
-  let published = false;
   try {
     for (const b of built) {
       writePrivate(
@@ -630,52 +697,60 @@ export function runReference(argv: string[]): number {
 
     if (fs.existsSync(out)) {
       fs.renameSync(out, aside);
-      // A build first published before the marker existed carries none; plant
-      // one now that this stage owns the aside name, so a crash between here
-      // and the rename-in leaves a recoverable, sweepable directory.
-      if (!fs.existsSync(path.join(aside, RUN_MARKER)))
-        writePrivate(path.join(aside, RUN_MARKER), `${unique}\n`);
+      // The marker on the aside is (re)written to name the aside's own
+      // unique id — a build first published before the marker existed
+      // carries none, and a build published by an earlier run carries that
+      // run's id — so the name and the marker agree however the build got
+      // here. This write sits inside the guarded swap on purpose: when it
+      // fails (a read-only directory), the rollback below puts the
+      // published build back instead of stranding it under a name whose
+      // marker disagrees — a stranded directory later recovery refuses to
+      // look at.
+      writePrivate(path.join(aside, RUN_MARKER), `${unique}\n`);
     }
-    try {
-      fs.renameSync(staging, out);
-    } catch (e) {
-      // Put the published build back before failing.
-      if (fs.existsSync(aside) && !fs.existsSync(out))
-        fs.renameSync(aside, out);
-      throw e;
-    }
-    published = true;
-    fs.rmSync(aside, { recursive: true, force: true });
+    fs.renameSync(staging, out);
   } catch (e) {
+    if (fs.existsSync(aside) && !fs.existsSync(out)) {
+      // Put the published build back before failing — including the case
+      // where planting its marker is what failed.
+      try {
+        fs.renameSync(aside, out);
+      } catch {
+        // the original error is the one to report
+      }
+    }
     fs.rmSync(staging, { recursive: true, force: true });
     process.stderr.write(
-      (published
-        ? `reference: published the rebuild but could not clean up ${aside} — `
-        : `reference: rebuild failed — nothing published, the previous build is untouched — `) +
+      `reference: rebuild failed — nothing published, the previous build is untouched — ` +
         `${e instanceof Error ? e.message : String(e)}\n`,
     );
     return 1;
   }
+  try {
+    fs.rmSync(aside, { recursive: true, force: true });
+  } catch (e) {
+    process.stderr.write(
+      `reference: published the rebuild but could not clean up ${aside} — ` +
+        `${e instanceof Error ? e.message : String(e)}\n`,
+    );
+  }
 
   // Sweep crash leftovers from earlier runs: unique-named staging/aside
-  // directories a killed process never cleaned. Only directories carrying
-  // the run marker are swept, and only those older than an hour — a rebuild
-  // takes seconds, so anything younger is a live concurrent run's private
-  // directory, and deleting it (or its aside, the only copy of the build it
-  // moved out of the way) is exactly the corruption the private names exist
-  // to prevent. The marker is the evidence that the stage created the
-  // directory: without it, this sweep once deleted a user's manual backup
-  // that happened to share the filename prefix.
+  // directories a killed process never cleaned. Only directories whose name
+  // and run marker agree (ownsSibling) are swept, and only those older than
+  // an hour — a rebuild takes seconds, so anything younger is a live
+  // concurrent run's private directory, and deleting it (or its aside, the
+  // only copy of the build it moved out of the way) is exactly the
+  // corruption the private names exist to prevent. The marker alone was the
+  // evidence once, and it was not enough: this sweep deleted a user's manual
+  // backup that happened to share the filename prefix, and a COPIED build
+  // (which inherits the marker, whose content then names the original run)
+  // would be just as dead.
   const HOUR_MS = 3600_000;
   for (const f of fs.readdirSync(corpus)) {
-    if (
-      !f.startsWith(`${OUT_DIR}.staging-`) &&
-      !f.startsWith(`${OUT_DIR}.prev-`)
-    ) {
-      continue;
-    }
+    if (!SIBLING_RE.test(f)) continue;
+    if (!ownsSibling(corpus, f)) continue;
     const p = path.join(corpus, f);
-    if (!fs.existsSync(path.join(p, RUN_MARKER))) continue;
     const st = fs.statSync(p, { throwIfNoEntry: false });
     if (st === undefined) continue;
     const age = Date.now() - st.mtimeMs;

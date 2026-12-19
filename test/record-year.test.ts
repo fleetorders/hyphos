@@ -65,6 +65,21 @@ describe("the UTC day a record was written on", () => {
     expect(recordDay("Tue, 31 Dec 2022 19:30:00 -05:00")).toBe("2023-01-01");
   });
 
+  it("applies a mail offset followed by a comment, and refuses invalid ones", () => {
+    // RFC 5322 allows a comment after the zone ("+0300 (Athens)"); matching
+    // the whole trailing part made such a header fall back to UTC — off by
+    // the offset, enough to move the record across a day boundary.
+    expect(recordDay("Tue, 31 Dec 2022 01:30:00 +0300 (Athens)")).toBe(
+      "2022-12-30",
+    );
+    // An invalid offset (minutes 60) is an unknowable zone, read as UTC —
+    // never applied as garbage minutes that push the day over.
+    expect(recordDay("Tue, 31 Dec 2022 23:30:00 -0060")).toBe("2022-12-31");
+    expect(parseRfc5322Date("Tue, 31 Dec 2022 23:30:00 -0060")).toBe(
+      parseRfc5322Date("Tue, 31 Dec 2022 23:30:00 +0000"),
+    );
+  });
+
   it("resolves RFC zone words, unknown ones as UTC", () => {
     expect(parseRfc5322Date("Thu, 13 Aug 2026 11:24:14 EST")).toBe(
       parseRfc5322Date("Thu, 13 Aug 2026 16:24:14 GMT"),

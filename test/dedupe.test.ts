@@ -161,6 +161,23 @@ describe("dropNearDuplicateLines", () => {
     expect(r.removed).toBe(0);
   });
 
+  it("keeps a bare-year resend off the dated original", () => {
+    // A bare four-digit year names no calendar day, so the reference stage
+    // rejects it as undated — but a year can be read from it, and grouping
+    // it with that year's dated records let the longer resend remove the
+    // dated original, the only copy the day resolver could keep. It files
+    // with the undated now.
+    const original = line("2020-05-05T10:00:00Z", LETTER, 30);
+    const resend = line(
+      "2020",
+      LETTER + " and one further point about the budget",
+      36,
+    );
+    const r = dropNearDuplicateLines([original, resend]);
+    expect(r.kept).toHaveLength(2);
+    expect(r.removed).toBe(0);
+  });
+
   it("keeps the clean copy when the fuller resend carries an em dash", () => {
     // The fuller copy would win on length alone, but it carries the engine's
     // AI marker and the reference stage rejects marked texts — keeping it

@@ -190,33 +190,41 @@ export function claudeScratchDir(): string {
   const override = process.env.HYPHOS_SCRATCH;
   let scratch = claudeScratchPath();
   if (override) {
-    // The override parent decides where the trusted working directory lives:
-    // whoever controls it can replace or steer the child after every check
-    // below, so the parent is validated too, not just the child. statSync
-    // follows a symlinked override — what it points at is what gets used —
-    // and the parent must be the user's own and closed to group and other
-    // (on Unix; on Windows the operator vouches for the folder, see above).
-    const ps = fs.statSync(override, { throwIfNoEntry: false });
+    // Resolve the override ONCE, and validate and use the same directory.
+    // statSync(override) and realpathSync(override) disagree on a path
+    // ending in `symlink/..` (the kernel resolves the symlink before the
+    // parent hop; realpath pops the last component lexically), so the old
+    // validate-then-realpath order checked one parent while the scratch
+    // child — the directory this call empties before every backend run —
+    // lived in another.
+    const refuse = (): Error =>
+      new Error(
+        "HYPHOS_SCRATCH is not a directory you control (yours alone, not " +
+          "group- or world-writable): " +
+          override +
+          " — point it at a folder of yours, then retry",
+      );
+    let resolved: string;
+    try {
+      resolved = fs.realpathSync(override);
+    } catch {
+      // An override that does not exist (or cannot be resolved) gets the
+      // friendly refusal rather than a raw ENOENT.
+      throw refuse();
+    }
+    const ps = fs.statSync(resolved, { throwIfNoEntry: false });
     if (
       !ps ||
       !ps.isDirectory() ||
       (unix && uid !== undefined && ps.uid !== uid) ||
       (unix && (ps.mode & 0o022) !== 0)
     ) {
-      throw new Error(
-        "HYPHOS_SCRATCH is not a directory you control (yours alone, not " +
-          "group- or world-writable): " +
-          override +
-          " — point it at a folder of yours, then retry",
-      );
+      throw refuse();
     }
-    // Pin the directory that was validated. statSync followed symlinks, so
-    // what passed the checks is the directory realpath names, not the
-    // override entry itself; deriving the scratch child from the resolved
-    // path means the cleanup and the backend startup below operate on the
-    // directory that was validated, and replacing the override entry after
-    // validation cannot redirect them somewhere else.
-    if (unix) scratch = path.join(fs.realpathSync(override), "hyphos-rewrite");
+    // Pin the resolved directory: the cleanup and the backend startup below
+    // operate on the directory that was validated, and replacing the
+    // override entry after validation cannot redirect them elsewhere.
+    scratch = path.join(resolved, "hyphos-rewrite");
   }
   const st = fs.lstatSync(scratch, { throwIfNoEntry: false });
   if (st && (!st.isDirectory() || (uid !== undefined && st.uid !== uid))) {
