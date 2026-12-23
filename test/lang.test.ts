@@ -28,14 +28,19 @@ describe("splitByLang", () => {
     expect(splitByLang(mixed).map(([l]) => l)).toEqual(["el", "en"]);
   });
 
-  it("a short greeting does not split an English mail", () => {
+  it("splits a short non-English paragraph out however short it is", () => {
+    // A minority side under 15 words used to merge into the majority text,
+    // letting its vocabulary ride along into the majority language's
+    // profile. Each language run is now its own tagged chunk — a
+    // greeting-sized Greek opener becomes an el chunk, not English
+    // vocabulary.
     const greeting =
       "Καλημέρα,\n\n" +
       "quick update, the migration finished and the checks are " +
       "green so I am closing the ticket and moving to the next " +
       "item on the list for this week.";
     const got = splitByLang(greeting);
-    expect(got.length).toBe(1);
-    expect(got[0]![0]).toBe("en");
+    expect(got.map(([l]) => l)).toEqual(["el", "en"]);
+    expect(got[0]![1]).toBe("Καλημέρα,");
   });
 });

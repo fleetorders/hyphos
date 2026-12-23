@@ -15,10 +15,10 @@
  * only (counts) — never message text, names, or addresses (privacy contract).
  *
  * ── Why not mailparser ────────────────────────────────────────────────────────
- * `mailparser` is a dependency of this package, but its parser is not used —
- * only `iconv-lite`, its charset engine, is. Its high-level `simpleParser`
- * disagrees with what this stage needs from MIME in three ways, each of which
- * changes the extracted corpus:
+ * This package does not depend on `mailparser`: MIME is parsed below, and
+ * charsets are decoded by `iconv-lite`, a direct dependency. `mailparser`'s
+ * high-level `simpleParser` disagrees with what this stage needs from MIME in
+ * three ways, each of which changes the extracted corpus:
  *   1. It AGGREGATES every text/plain (or every text/html) part into one string,
  *      whereas a SINGLE body part must be selected. Messages with two html
  *      branches (e.g. an empty body next to a signature part) then gain
@@ -45,11 +45,11 @@ import { whitespaceSplit } from "../lib/text.js";
 import { Counter } from "../lib/counter.js";
 import { corpusDir } from "../lib/paths.js";
 
-// iconv-lite is declared as a direct dependency: as a nested transitive of
-// mailparser it sat off this module's require path in production installs
-// (--omit=dev), and the CLI died on a missing module. It is loaded via
-// createRequire either way, and decodes with U+FFFD replacement for
-// undecodable bytes.
+// iconv-lite is declared as a direct dependency, never only as another
+// package's transitive: when it arrived solely nested under a dependency, it
+// sat off this module's require path in production installs (--omit=dev), and
+// the CLI died on a missing module. It is loaded via createRequire, and
+// decodes with U+FFFD replacement for undecodable bytes.
 const iconv = createRequire(import.meta.url)("iconv-lite") as {
   decode(
     buf: Buffer,
